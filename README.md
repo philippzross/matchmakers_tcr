@@ -54,6 +54,7 @@ matchmakers_tcr/
 │   ├── method_summary_template.md
 │   └── reference_peptides.md  # Targets, NUP210 WT control, and closest PDB pMHC templates
 ├── experiments/            # Intermediate model runs, structures, and scores (gitignored)
+├── modal_apps/             # Serverless GPU workflows & smoke test on Modal
 ├── scripts/
 │   └── extract_reference.py
 ├── src/matchmakers_tcr/
@@ -73,6 +74,12 @@ Install the package in editable mode (core package uses Python stdlib only):
 
 ```bash
 pip install -e .
+```
+
+Or include Modal for serverless GPU compute:
+
+```bash
+pip install -e ".[modal]"
 ```
 
 Inspect reference data and targets:
@@ -99,9 +106,20 @@ Re-extract `data/reference/` from the raw Excel workbook if needed:
 python3 scripts/extract_reference.py
 ```
 
+## Modal Cloud Compute
+
+Serverless GPU apps live under `modal_apps/` and share two persistent Modal Volumes (`matchmakers-weights` at `/weights` and `matchmakers-runs` at `/runs`):
+
+1. Configure `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` as environment variables (or run `modal setup` locally).
+2. Run the lightweight `L4` GPU + Volume + TCRAFT smoke test:
+
+```bash
+modal run modal_apps/smoke_test.py
+```
+
 Run tests and linter:
 
 ```bash
 pytest
-ruff check src tests scripts
+ruff check src tests scripts modal_apps
 ```
