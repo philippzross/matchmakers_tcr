@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from matchmakers_tcr.reference import CANONICAL_AMINO_ACIDS, load_reference
+import csv
+import re
+from pathlib import Path
+
+from matchmakers_tcr.reference import CANONICAL_AMINO_ACIDS, default_reference_dir, load_reference
 
 
 def test_tcraft_gene_counts_and_anchors() -> None:
@@ -48,3 +52,37 @@ def test_targets_and_constraints() -> None:
     assert ref.target_by_number[1].hla_allele == "HLA-A*02:01"
     assert ref.target_by_number[2].peptide == "AIDAALTFV"
     assert ref.target_by_number[2].hla_allele == "HLA-A*02:01"
+
+
+def test_reference_peptides_table() -> None:
+    path = Path(default_reference_dir()) / "reference_peptides.csv"
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == ["allele", "peptide", "PDB entry", "citation", "notes"]
+        rows = list(reader)
+
+    peptides = [row["peptide"] for row in rows]
+    assert len(peptides) == len(set(peptides)), "Duplicate peptides in reference_peptides.csv"
+    for required in (
+        "YLSGLNYLV",
+        "AIDAALTFV",
+        "AIDAALTSV",
+        "LLLGIGILV",
+        "CLGGLLTMV",
+        "FLWGPRALV",
+        "GLMWLSYFV",
+        "RLSSPLHFV",
+        "AMDLGIHKV",
+    ):
+        assert required in peptides
+
+    for row in rows:
+        assert row["allele"] == "HLA-A*02:01"
+        assert len(row["peptide"]) == 9 and set(row["peptide"]) <= CANONICAL_AMINO_ACIDS
+        assert row["citation"].strip()
+        assert row["notes"].strip()
+        pdb_id = row["PDB entry"].strip()
+        if pdb_id:
+            assert re.fullmatch(r"[0-9A-Z]{4}", pdb_id)
+        else:
+            assert row["peptide"] in {"YLSGLNYLV", "AIDAALTFV", "AIDAALTSV"}

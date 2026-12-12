@@ -48,10 +48,11 @@ Design paired T cell receptor **CDR3$\alpha$** and **CDR3$\beta$** sequences on 
 matchmakers_tcr/
 ├── data/
 │   ├── raw/                # Official competition Excel workbook (read-only archive)
-│   ├── reference/          # Clean CSV/JSON reference tables extracted from the workbook
+│   ├── reference/          # Clean CSV/JSON reference tables & control/template peptides
 │   └── external/           # Public datasets (VDJdb, IEDB, STCRDab, etc. — gitignored)
 ├── docs/
-│   └── method_summary_template.md
+│   ├── method_summary_template.md
+│   └── reference_peptides.md  # Targets, NUP210 WT control, and closest PDB pMHC templates
 ├── experiments/            # Intermediate model runs, structures, and scores (gitignored)
 ├── scripts/
 │   └── extract_reference.py
