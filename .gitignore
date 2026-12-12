@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Notebooks & IDE
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+
+# Large downloaded datasets, checkpoints, and scratch experiment artifacts
+data/external/*
+!data/external/.gitkeep
+experiments/*
+!experiments/.gitkeep
+*.pdb
+*.cif
+*.mmcif
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.h5
+*.hdf5
+*.parquet
+*.tar.gz
+*.zip
+
+# Keep local submission drafts untracked until explicitly added
+submissions/*
+!submissions/.gitkeep

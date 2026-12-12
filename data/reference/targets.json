@@ -1,0 +1,33 @@
+{
+  "competition": "MATCHMAKERS TCR Design Challenge",
+  "website": "https://tcrmatchmakers.org/tcr-design-challenge/",
+  "scaffold_reference": {
+    "platform": "TCRAFT",
+    "citation": "Gaglione et al., Immunity 2026, 59(2):477-493.e9",
+    "doi": "10.1016/j.immuni.2026.01.001"
+  },
+  "constraints": {
+    "cdr3_min_length": 10,
+    "cdr3_max_length": 18,
+    "max_designs_per_target": 200,
+    "guaranteed_tested_per_target": 100,
+    "team_name_pattern": "^[a-z0-9-]+$",
+    "sample_id_format": "{team}_{epitope_number}_{rank}"
+  },
+  "timeline": {
+    "kickoff_utc": "2026-12-02",
+    "submission_deadline_pst": "2026-12-22T10:00:00-08:00"
+  },
+  "targets": [
+    {
+      "epitope_number": 1,
+      "peptide": "YLSGLNYLV",
+      "hla_allele": "HLA-A*02:01"
+    },
+    {
+      "epitope_number": 2,
+      "peptide": "AIDAALTFV",
+      "hla_allele": "HLA-A*02:01"
+    }
+  ]
+}
