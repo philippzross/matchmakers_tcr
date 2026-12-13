@@ -1,0 +1,150 @@
+{
+  "tool": "PMGen",
+  "model_name": "PMGen-initial_guess (model_2_ptm)",
+  "training_cutoff": "AlphaFold2 monomer_ptm (2018-04-30) + PANDORA template DB (self-PDB excluded via --benchmark_exclude_ids)",
+  "includes_b2m": false,
+  "b2m_note": "PMGen hard-codes MHC-I as Heavy chain + Peptide only (asserts no '/' in mhc_seq for mhc_type=1) and drops B2M from templates.",
+  "uses_msa": false,
+  "num_templates": 4,
+  "num_recycles": 3,
+  "models": [
+    "model_2_ptm"
+  ],
+  "pandora_db_presence_of_controls": {
+    "7ZUC": false,
+    "3REW": true,
+    "1QEW": true,
+    "3I6G": true,
+    "6EWC": true,
+    "9X7U": false
+  },
+  "gpu": "NVIDIA A100-SXM4-40GB, 40960 MiB",
+  "gpu_tier": "A100-40GB",
+  "gpu_rate_usd_per_sec": 0.000583,
+  "weights_precached": true,
+  "weight_download_sec": 1.83,
+  "inference_sec": 293.22,
+  "total_gpu_container_sec": 298.78,
+  "avg_inference_sec_per_target": 32.58,
+  "estimated_inference_cost_usd": 0.1709,
+  "estimated_total_gpu_cost_usd": 0.1742,
+  "targets": {
+    "7ZUC": {
+      "top_pdb": "7ZUC.pdb",
+      "source_filename": "7ZUC_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "2CLR",
+        "3QFJ",
+        "3D3V",
+        "1QRN"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "3REW": {
+      "top_pdb": "3REW.pdb",
+      "source_filename": "3REW_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "6PTE",
+        "1EEY",
+        "6R2L",
+        "3MRL"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "1QEW": {
+      "top_pdb": "1QEW.pdb",
+      "source_filename": "1QEW_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "6SSA",
+        "6SS7",
+        "6SS9",
+        "6SS8"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "3I6G": {
+      "top_pdb": "3I6G.pdb",
+      "source_filename": "3I6G_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "4NNY",
+        "4NNX",
+        "3BGM",
+        "5HHN"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "6EWC": {
+      "top_pdb": "6EWC.pdb",
+      "source_filename": "6EWC_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "6EWA",
+        "2X4U",
+        "1P7Q",
+        "1HHJ"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "9X7U": {
+      "top_pdb": "9X7U.pdb",
+      "source_filename": "9X7U_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "4EUP",
+        "2GTZ",
+        "1JHT",
+        "3QFD"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "AID_WT": {
+      "top_pdb": "AID_WT.pdb",
+      "source_filename": "AID_WT_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "6PTE",
+        "1HSA",
+        "1HHG",
+        "4I48"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "YLS": {
+      "top_pdb": "YLS.pdb",
+      "source_filename": "YLS_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "5F9J",
+        "1EEY",
+        "5FA4",
+        "3MRH"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    },
+    "AID": {
+      "top_pdb": "AID.pdb",
+      "source_filename": "AID_model_1_model_2_ptm.pdb",
+      "templates_used": [
+        "1HSA",
+        "6PTE",
+        "1QR1",
+        "1HHG"
+      ],
+      "ca_count": 284,
+      "mean_plddt_all": 0.0,
+      "mean_plddt_peptide": 0.0
+    }
+  }
+}

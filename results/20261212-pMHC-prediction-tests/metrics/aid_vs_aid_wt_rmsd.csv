@@ -1,0 +1,4 @@
+method,method_label,heavy_full_groove_rmsd,heavy_groove_1_180_rmsd,heavy_alpha3_181_275_rmsd,b2m_groove_rmsd,b2m_self_rmsd,peptide_groove_ca_rmsd,peptide_p4_p8_groove_ca_rmsd,p8_ca_shift_A,max_pep_ca_shift_A,max_pep_shift_pos,per_pos_pep_ca_A
+protenix,Protenix (v1.0.0),0.4931,0.2594,0.7592,0.4155,0.0731,0.7355,0.9822,0.3714,1.7867,6,"[0.101, 0.068, 0.135, 0.207, 0.544, 1.787, 1.075, 0.371, 0.11]"
+esmfold2,ESMFold2.1,0.6646,0.0991,1.1225,0.5579,0.1502,0.2588,0.338,0.6134,0.6134,8,"[0.031, 0.007, 0.044, 0.173, 0.282, 0.19, 0.223, 0.613, 0.168]"
+pmgen,PMGen,0.2517,0.0892,0.4103,,,0.3263,0.398,0.4705,0.4705,8,"[0.065, 0.104, 0.24, 0.302, 0.463, 0.28, 0.432, 0.471, 0.306]"

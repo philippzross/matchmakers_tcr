@@ -28,6 +28,7 @@ experiments/*
 *.pdb
 *.cif
 *.mmcif
+*.a3m
 *.pt
 *.pth
 *.ckpt

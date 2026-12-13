@@ -1,0 +1,10 @@
+target_id,peptide,pair,heavy_full_groove_rmsd,heavy_groove_1_180_rmsd,heavy_alpha3_181_275_rmsd,b2m_groove_rmsd,b2m_self_rmsd,peptide_groove_ca_rmsd,peptide_p4_p8_groove_ca_rmsd,peptide_groove_heavy_atom_rmsd
+YLS,YLSGLNYLV,Protenix (v1.0.0) vs ESMFold2.1,0.4488,0.155,0.7331,0.4287,0.1813,0.2618,0.3009,0.5054
+YLS,YLSGLNYLV,Protenix (v1.0.0) vs PMGen,0.6156,0.2107,1.0065,,,0.3585,0.3879,1.5493
+YLS,YLSGLNYLV,ESMFold2.1 vs PMGen,0.6936,0.2182,1.1412,,,0.4012,0.4025,1.4628
+AID,AIDAALTFV,Protenix (v1.0.0) vs ESMFold2.1,0.635,0.1987,1.0451,0.2926,0.1744,0.9624,1.2813,1.8544
+AID,AIDAALTFV,Protenix (v1.0.0) vs PMGen,0.4813,0.2484,0.744,,,0.5082,0.5052,1.1075
+AID,AIDAALTFV,ESMFold2.1 vs PMGen,0.5891,0.266,0.933,,,0.9322,1.1687,1.4521
+AID_WT,AIDAALTSV,Protenix (v1.0.0) vs ESMFold2.1,0.5585,0.2456,0.8881,0.3357,0.1187,0.4957,0.6572,0.8383
+AID_WT,AIDAALTSV,Protenix (v1.0.0) vs PMGen,0.3836,0.3733,0.4024,,,0.6011,0.6562,1.248
+AID_WT,AIDAALTSV,ESMFold2.1 vs PMGen,0.5603,0.2766,0.874,,,0.9099,1.1296,1.3258

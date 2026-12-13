@@ -1,0 +1,38 @@
+# ChimeraX alignment visualization script
+# Open directly in UCSF ChimeraX: File -> Open -> <this .cxc file>
+close all
+set bgColor white
+lighting soft
+graphics silhouettes true
+open aligned_structures/1QEW/1QEW_crystal.cif
+color #1 #333333
+hide #1 atoms
+cartoon #1
+transparency #1/A,B 45 cartoons
+show #1/C atoms
+style #1/C stick
+open aligned_structures/1QEW/1QEW_protenix.cif
+color #2 #2563eb
+hide #2 atoms
+cartoon #2
+transparency #2/A,B 65 cartoons
+show #2/C atoms
+style #2/C stick
+open aligned_structures/1QEW/1QEW_esmfold2.cif
+color #3 #ea580c
+hide #3 atoms
+cartoon #3
+transparency #3/A,B 65 cartoons
+show #3/C atoms
+style #3/C stick
+open aligned_structures/1QEW/1QEW_pmgen.cif
+color #4 #059669
+hide #4 atoms
+cartoon #4
+transparency #4/A,B 65 cartoons
+show #4/C atoms
+style #4/C stick
+view #1/C
+zoom 0.65
+# Tip: run 'view #1' to zoom out to full Heavy + B2M + Peptide complex.
+# Tip: run 'hide #2-4/A,B cartoons' to inspect only the peptide sticks in #1's groove.
