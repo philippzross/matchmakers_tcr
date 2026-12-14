@@ -1,0 +1,52 @@
+[
+  {
+    "shard_id": "boltz2_xray_w0",
+    "tool": "boltz2_xray",
+    "fc_id": "fc-01M9SHEPQYKDP5WTQT9JC1PPW2"
+  },
+  {
+    "shard_id": "boltz2_xray_w1",
+    "tool": "boltz2_xray",
+    "fc_id": "fc-01M9SHEQ4A4BXVYH3CM58448Q4"
+  },
+  {
+    "shard_id": "boltz2_md_w0",
+    "tool": "boltz2_md",
+    "fc_id": "fc-01M9SHEQE41GXWPZKDWZFHP2PB"
+  },
+  {
+    "shard_id": "boltz2_md_w1",
+    "tool": "boltz2_md",
+    "fc_id": "fc-01M9SHEQSNAD1GM2NWEWZ13YZA"
+  },
+  {
+    "shard_id": "protenix_full_w0",
+    "tool": "protenix",
+    "fc_id": "fc-01M9SHER570GBHG2ET0EG7TH7V"
+  },
+  {
+    "shard_id": "protenix_sub_w0",
+    "tool": "protenix",
+    "fc_id": "fc-01M9SHERFD683JFP3HTK4KPB4N"
+  },
+  {
+    "shard_id": "protenix_sub_w1",
+    "tool": "protenix",
+    "fc_id": "fc-01M9SHERVXJ50C97MZKF2EZ6M1"
+  },
+  {
+    "shard_id": "esmfold2_w0",
+    "tool": "esmfold2",
+    "fc_id": "fc-01M9SHES09K841FZHATHXTVABQ"
+  },
+  {
+    "shard_id": "esmfold2_w1",
+    "tool": "esmfold2",
+    "fc_id": "fc-01M9SHES2NXKFWV6CHAKKXSN61"
+  },
+  {
+    "shard_id": "esmfold2_w2",
+    "tool": "esmfold2",
+    "fc_id": "fc-01M9SHES518F9E6XRA63F8DXXG"
+  }
+]

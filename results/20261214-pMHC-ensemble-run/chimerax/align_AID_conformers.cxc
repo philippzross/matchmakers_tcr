@@ -1,0 +1,54 @@
+# UCSF ChimeraX script: AID (AIDAALTFV) Candidate Conformations for TCR Design
+close all
+set bgColor white
+lighting soft
+graphics silhouettes true
+open aligned_structures/AID_pooled_C0_boltz2_xray_seed104_sample1.cif
+color #1 #cccccc
+hide #1 atoms
+cartoon #1/A,B
+transparency #1/A,B 45 cartoons
+open aligned_structures/AID_boltz2_xray_c0_seed110_sample0.cif
+color #2 #0072B2
+hide #2 atoms
+hide #2 cartoons
+show #2/C atoms
+style #2/C stick
+open aligned_structures/AID_boltz2_md_c0_seed204_sample1.cif
+color #3 #16A34A
+hide #3 atoms
+hide #3 cartoons
+show #3/C atoms
+style #3/C stick
+open aligned_structures/AID_protenix_c0_seed107_sample0.cif
+color #4 #D55E00
+hide #4 atoms
+hide #4 cartoons
+show #4/C atoms
+style #4/C stick
+open aligned_structures/AID_esmfold2_c0_seed0_sample1.cif
+color #5 #A21CAF
+hide #5 atoms
+hide #5 cartoons
+show #5/C atoms
+style #5/C stick
+open aligned_structures/AID_pooled_C0_boltz2_xray_seed104_sample1.cif
+color #6 #CA8A04
+hide #6 atoms
+hide #6 cartoons
+show #6/C atoms
+style #6/C stick
+open aligned_structures/AID_pooled_C1_protenix_seed104_sample0.cif
+color #7 #06B6D4
+hide #7 atoms
+hide #7 cartoons
+show #7/C atoms
+style #7/C stick
+open aligned_structures/AID_pooled_C2_boltz2_md_seed207_sample0.cif
+color #8 #DC2626
+hide #8 atoms
+hide #8 cartoons
+show #8/C atoms
+style #8/C stick
+view #1/C
+zoom 0.6

@@ -1,0 +1,9 @@
+tool,medoid_tag,sample_id,cluster_size,cluster_fraction,min_pep_ca_rmsd,min_pep_bulge_ca_rmsd,min_pep_heavy_rmsd,is_top1_conf
+boltz2_xray,c0,seed104_sample0,25,1.0,1.8322,2.4392,1.9386,False
+boltz2_md,c0,seed205_sample2,14,0.56,1.6498,2.1761,1.9347,False
+boltz2_md,c1,seed202_sample4,10,0.4,0.4728,0.5323,1.153,False
+protenix,c0,seed102_sample2,49,0.98,1.8342,2.4421,2.1261,False
+esmfold2,c0,seed4_sample1,50,1.0,1.6642,2.1942,2.2632,False
+mhcfine,c0,seed1_sample4,50,1.0,1.875,2.4892,2.2941,False
+mhcdiff_medoids,c0,mhcdiff_c0_sample_026,1,0.5,2.4795,2.9281,3.8683,True
+mhcdiff_medoids,c1,mhcdiff_c1_sample_014,1,0.5,1.3237,1.6365,2.9583,False

@@ -1,0 +1,74 @@
+# UCSF ChimeraX script: 9X7U Explicit-Solvent Cluster-0 Medoids vs Crystal
+close all
+set bgColor white
+lighting soft
+graphics silhouettes true
+open aligned_structures/9X7U_crystal_with_waters.cif
+color #1 #222222
+hide #1 atoms
+cartoon #1/A,B
+transparency #1/A,B 50 cartoons
+show #1/C atoms
+style #1/C stick
+open aligned_structures/boltz2_xray_c0_seed104_sample0_hydrated.cif
+color #2 #1d4ed8
+hide #2 atoms
+cartoon #2/A,B
+transparency #2/A,B 75 cartoons
+show #2/C atoms
+style #2/C stick
+show #2/W atoms
+style #2/W sphere
+size #2/W atomRadius 0.45
+open aligned_structures/boltz2_md_c0_seed205_sample2_hydrated.cif
+color #3 #0891b2
+hide #3 atoms
+cartoon #3/A,B
+transparency #3/A,B 75 cartoons
+show #3/C atoms
+style #3/C stick
+show #3/W atoms
+style #3/W sphere
+size #3/W atomRadius 0.45
+open aligned_structures/protenix_c0_seed102_sample2_hydrated.cif
+color #4 #7c3aed
+hide #4 atoms
+cartoon #4/A,B
+transparency #4/A,B 75 cartoons
+show #4/C atoms
+style #4/C stick
+show #4/W atoms
+style #4/W sphere
+size #4/W atomRadius 0.45
+open aligned_structures/esmfold2_c0_seed4_sample1_hydrated.cif
+color #5 #ea580c
+hide #5 atoms
+cartoon #5/A,B
+transparency #5/A,B 75 cartoons
+show #5/C atoms
+style #5/C stick
+show #5/W atoms
+style #5/W sphere
+size #5/W atomRadius 0.45
+open aligned_structures/mhcdiff_medoids_c0_mhcdiff_c0_sample_026_hydrated.cif
+color #6 #059669
+hide #6 atoms
+cartoon #6/A,B
+transparency #6/A,B 75 cartoons
+show #6/C atoms
+style #6/C stick
+show #6/W atoms
+style #6/W sphere
+size #6/W atomRadius 0.45
+open aligned_structures/crystal_dry_ctrl_9X7U_hydrated.cif
+color #7 #374151
+hide #7 atoms
+cartoon #7/A,B
+transparency #7/A,B 75 cartoons
+show #7/C atoms
+style #7/C stick
+show #7/W atoms
+style #7/W sphere
+size #7/W atomRadius 0.45
+view #1/C
+zoom 0.6

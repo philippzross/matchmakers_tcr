@@ -29,6 +29,8 @@ experiments/*
 *.cif
 *.mmcif
 *.a3m
+*.xtc
+*.dcd
 *.pt
 *.pth
 *.ckpt

@@ -1,0 +1,37 @@
+{
+  "stage1_tools": {
+    "boltz2 (xray+md)": {
+      "wall_sec": 624.81,
+      "cost_usd": 0.3386
+    },
+    "protenix": {
+      "wall_sec": 994.09,
+      "cost_usd": 0.5387
+    },
+    "esmfold2": {
+      "wall_sec": 947.55,
+      "cost_usd": 0.2103
+    },
+    "mhcfine": {
+      "wall_sec": 1266.35,
+      "cost_usd": 0.2812
+    },
+    "mhcdiff": {
+      "wall_sec": 116.61,
+      "cost_usd": 0.0259
+    }
+  },
+  "stage2_implicit_cost_usd": 0.187,
+  "stage4_explicit_cost_usd": 6.6123,
+  "total_smoke_test_usd": 8.194,
+  "projected_13_complex_usd": 106.52,
+  "gpu_rates_usd_per_sec": {
+    "T4": 0.000164,
+    "L4": 0.000222,
+    "A10G": 0.000306,
+    "L40S": 0.000542,
+    "A100-40GB": 0.000583,
+    "A100-80GB": 0.000694,
+    "H100": 0.001097
+  }
+}

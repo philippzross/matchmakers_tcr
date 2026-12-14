@@ -1,0 +1,36 @@
+{
+  "n_total": 100,
+  "n_valid": 100,
+  "n_divergent_gt10A": 0,
+  "n_broken_ca": 0,
+  "valid_ca_mean": 1.8095,
+  "valid_ca_median": 1.8188,
+  "valid_ca_min": 1.2889,
+  "gromos_0p75_n_clusters": 8,
+  "gromos_0p75_top1_frac": 0.89,
+  "gromos_0p75_entropy": 0.5444,
+  "gromos_0p50_n_clusters": 31,
+  "gromos_vs_hier_0p75_ari": 0.6423,
+  "selected_medoids": [
+    {
+      "medoid_id": "mhcdiff_c0_sample_026",
+      "cluster_id": 0,
+      "cluster_size": 89,
+      "cluster_fraction": 0.89,
+      "sample_id": "sample_026",
+      "file": "sample_026.cif",
+      "pep_ca_rmsd": 1.8237,
+      "pep_bulge_ca_rmsd": 2.4149
+    },
+    {
+      "medoid_id": "mhcdiff_c1_sample_014",
+      "cluster_id": 1,
+      "cluster_size": 3,
+      "cluster_fraction": 0.03,
+      "sample_id": "sample_014",
+      "file": "sample_014.cif",
+      "pep_ca_rmsd": 1.5368,
+      "pep_bulge_ca_rmsd": 2.0054
+    }
+  ]
+}

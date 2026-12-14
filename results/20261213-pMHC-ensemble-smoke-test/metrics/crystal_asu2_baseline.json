@@ -1,0 +1,21 @@
+{
+  "heavy_full_ca_rmsd": 0.3811,
+  "groove_ca_rmsd": 0.3147,
+  "alpha3_ca_rmsd": 0.4819,
+  "b2m_grv_ca_rmsd": 0.2579,
+  "b2m_self_ca_rmsd": 0.1607,
+  "pep_ca_rmsd": 0.1217,
+  "pep_bulge_ca_rmsd": 0.1467,
+  "pep_heavy_rmsd": 0.436,
+  "pep_per_pos_ca": [
+    0.09,
+    0.09,
+    0.028,
+    0.167,
+    0.082,
+    0.121,
+    0.19,
+    0.149,
+    0.093
+  ]
+}

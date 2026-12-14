@@ -1,0 +1,42 @@
+[
+  {
+    "shard_id": "openmm_min_w0",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJAAPYSC65KWKMD10SR16Z"
+  },
+  {
+    "shard_id": "openmm_min_w1",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJAAXHD0MMP4M04A2RHNH2"
+  },
+  {
+    "shard_id": "openmm_min_w2",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJAB5BWCXX5AAFK7A3HFPD"
+  },
+  {
+    "shard_id": "openmm_min_w3",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJABBBEAETMN7758C5QKZJ"
+  },
+  {
+    "shard_id": "openmm_min_w4",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJABH35QQNA6Z9Z6BP31M6"
+  },
+  {
+    "shard_id": "openmm_min_w5",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJABYSQW5AM351BMNRS57G"
+  },
+  {
+    "shard_id": "openmm_min_w6",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJAC4Y8HSB4XFCPP8GQRZ5"
+  },
+  {
+    "shard_id": "openmm_min_w7",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SJACB2J7827SNAMZ88ZZT6"
+  }
+]

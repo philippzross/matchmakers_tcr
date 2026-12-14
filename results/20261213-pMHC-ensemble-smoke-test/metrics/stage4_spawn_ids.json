@@ -1,0 +1,50 @@
+[
+  {
+    "medoid_id": "crystal_dry_ctrl_9X7U",
+    "tool": "crystal_dry_ctrl",
+    "medoid_tag": "positive_ctrl",
+    "fc_id": "fc-01M9RWHAAF91A1F9XYG7YEP92Q"
+  },
+  {
+    "medoid_id": "boltz2_xray_c0_seed104_sample0",
+    "tool": "boltz2_xray",
+    "medoid_tag": "c0",
+    "fc_id": "fc-01M9RWHAENY94WBX8PKWF2YGET"
+  },
+  {
+    "medoid_id": "boltz2_md_c0_seed205_sample2",
+    "tool": "boltz2_md",
+    "medoid_tag": "c0",
+    "fc_id": "fc-01M9RWHAH1Z5Q6NPER6Z0PM6PN"
+  },
+  {
+    "medoid_id": "boltz2_md_c1_seed202_sample4",
+    "tool": "boltz2_md",
+    "medoid_tag": "c1",
+    "fc_id": "fc-01M9RWHAKHNTW45WPHZPRQ4WTK"
+  },
+  {
+    "medoid_id": "protenix_c0_seed102_sample2",
+    "tool": "protenix",
+    "medoid_tag": "c0",
+    "fc_id": "fc-01M9RWHAP04KB376GS09C21Z3K"
+  },
+  {
+    "medoid_id": "esmfold2_c0_seed4_sample1",
+    "tool": "esmfold2",
+    "medoid_tag": "c0",
+    "fc_id": "fc-01M9RWHARGD0CMGGCKTCM7E8R9"
+  },
+  {
+    "medoid_id": "mhcdiff_medoids_c0_mhcdiff_c0_sample_026",
+    "tool": "mhcdiff_medoids",
+    "medoid_tag": "c0",
+    "fc_id": "fc-01M9RWHATX1K7QGE05Q7QQBQ1M"
+  },
+  {
+    "medoid_id": "mhcdiff_medoids_c1_mhcdiff_c1_sample_014",
+    "tool": "mhcdiff_medoids",
+    "medoid_tag": "c1",
+    "fc_id": "fc-01M9RWHAXH8GM668Q7DK7BKQXX"
+  }
+]

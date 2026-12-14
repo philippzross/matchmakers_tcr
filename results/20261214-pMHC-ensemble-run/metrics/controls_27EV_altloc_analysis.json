@@ -1,0 +1,27 @@
+{
+  "crystal_altloc_A_vs_B": {
+    "occ_A": 0.47,
+    "occ_B": 0.53,
+    "pep_ca_rmsd_A": 0.0265,
+    "pep_heavy_rmsd_A": 1.1363,
+    "p5_his_heavy_rmsd_A": 3.0062
+  },
+  "tool_altloc_preferences": {
+    "boltz2_xray": {
+      "prefers_A": 20,
+      "prefers_B": 0
+    },
+    "boltz2_md": {
+      "prefers_A": 19,
+      "prefers_B": 1
+    },
+    "protenix": {
+      "prefers_A": 19,
+      "prefers_B": 1
+    },
+    "esmfold2": {
+      "prefers_A": 20,
+      "prefers_B": 0
+    }
+  }
+}

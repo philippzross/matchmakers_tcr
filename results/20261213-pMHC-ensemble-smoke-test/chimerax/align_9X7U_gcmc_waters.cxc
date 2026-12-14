@@ -1,0 +1,29 @@
+# UCSF ChimeraX script: 9X7U Crystal Bridging Waters vs GCMC+5ns MD Waters
+close all
+set bgColor white
+lighting soft
+graphics silhouettes true
+open aligned_structures/9X7U_crystal_with_waters.cif
+color #1 #cccccc
+color #1/C #222222
+hide #1 atoms
+cartoon #1/A,B
+transparency #1/A,B 65 cartoons
+show #1/C atoms
+style #1/C stick
+select #1/W & (#1/C :<4.2)
+show sel atoms
+color sel #dc2626
+style sel sphere
+size sel atomRadius 0.55
+open aligned_structures/crystal_dry_ctrl_9X7U_hydrated.cif
+color #2/C #0891b2
+hide #2/A,B atoms
+hide #2/A,B cartoons
+show #2/C,#2/W atoms
+style #2/C stick
+style #2/W sphere
+color #2/W #06b6d4
+size #2/W atomRadius 0.48
+view #1/C
+zoom 0.65

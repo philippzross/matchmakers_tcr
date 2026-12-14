@@ -1,0 +1,50 @@
+{
+  "run_name": "20261214-pMHC-ensemble-run",
+  "targets": [
+    "21EX",
+    "27EV",
+    "YLS",
+    "AID"
+  ],
+  "n_structures_total": 320,
+  "stage1_tools": {
+    "boltz2_xray": {
+      "gpu_tier": "L40S",
+      "n_workers": 2,
+      "sum_gpu_sec": 809.11,
+      "max_worker_sec": 406.76,
+      "cost_usd": 0.4386
+    },
+    "boltz2_md": {
+      "gpu_tier": "L40S",
+      "n_workers": 2,
+      "sum_gpu_sec": 877.68,
+      "max_worker_sec": 447.06,
+      "cost_usd": 0.4757
+    },
+    "protenix": {
+      "gpu_tier": "L40S",
+      "n_workers": 3,
+      "sum_gpu_sec": 1182.62,
+      "max_worker_sec": 464.49,
+      "cost_usd": 0.6411
+    },
+    "esmfold2": {
+      "gpu_tier": "L4",
+      "n_workers": 3,
+      "sum_gpu_sec": 2276.91,
+      "max_worker_sec": 873.55,
+      "cost_usd": 0.5054
+    }
+  },
+  "stage1_total_cost_usd": 2.0608,
+  "stage2_implicit": {
+    "gpu_tier": "L4",
+    "n_workers": 8,
+    "n_structures": 320,
+    "sum_gpu_sec": 1513.73,
+    "max_worker_sec": 215.53,
+    "cost_usd": 0.336
+  },
+  "total_cost_usd": 2.3968
+}

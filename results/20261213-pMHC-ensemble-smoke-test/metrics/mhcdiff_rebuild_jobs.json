@@ -1,0 +1,22 @@
+[
+  {
+    "tool": "mhcdiff_medoids",
+    "target_id": "9X7U",
+    "sample_id": "mhcdiff_c0_sample_026",
+    "raw_cif": "/runs/20261213-pMHC-ensemble-smoke-test/raw/mhcdiff/9X7U/sample_026.cif",
+    "rebuilt_raw_cif": "/runs/20261213-pMHC-ensemble-smoke-test/raw/mhcdiff_medoids/9X7U/mhcdiff_c0_sample_026.cif",
+    "min_cif": "/runs/20261213-pMHC-ensemble-smoke-test/minimized_dry/mhcdiff_medoids/9X7U/mhcdiff_c0_sample_026.cif",
+    "rebuild_ca_peptide": true,
+    "is_groove_only": false
+  },
+  {
+    "tool": "mhcdiff_medoids",
+    "target_id": "9X7U",
+    "sample_id": "mhcdiff_c1_sample_014",
+    "raw_cif": "/runs/20261213-pMHC-ensemble-smoke-test/raw/mhcdiff/9X7U/sample_014.cif",
+    "rebuilt_raw_cif": "/runs/20261213-pMHC-ensemble-smoke-test/raw/mhcdiff_medoids/9X7U/mhcdiff_c1_sample_014.cif",
+    "min_cif": "/runs/20261213-pMHC-ensemble-smoke-test/minimized_dry/mhcdiff_medoids/9X7U/mhcdiff_c1_sample_014.cif",
+    "rebuild_ca_peptide": true,
+    "is_groove_only": false
+  }
+]

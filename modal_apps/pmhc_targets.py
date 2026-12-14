@@ -134,3 +134,73 @@ PMHC_TARGETS: list[dict[str, Any]] = [
         "notes": "MATCHMAKERS Competition Target #2 (Epitope 2; NUP210 P8 S->F neoepitope).",
     },
 ]
+
+ENSEMBLE_SMOKE_RUN_NAME = "20261213-pMHC-ensemble-smoke-test"
+ENSEMBLE_FULL_RUN_NAME = "20261213-pMHC-ensemble-benchmark"
+
+OPTION_A_2026_CONTROLS: list[dict[str, Any]] = [
+    {
+        "id": "21EX",
+        "peptide": "VVPYEPPEV",
+        "category": "empirical_control",
+        "pdb_id": "21EX",
+        "release_date": "2026-09-09",
+        "resolution_angstrom": 2.02,
+        "anchors": "2;9",
+        "notes": (
+            "Post-2025 cutoff empirical control (p53 WT, Acta Cryst D 2026); paired with 21GJ."
+        ),
+    },
+    {
+        "id": "21GJ",
+        "peptide": "VVPDEPPEV",
+        "category": "empirical_control",
+        "pdb_id": "21GJ",
+        "release_date": "2026-09-09",
+        "resolution_angstrom": 1.83,
+        "anchors": "2;9",
+        "notes": (
+            "Post-2025 cutoff empirical control (p53 Y220D neoantigen); "
+            "single P4 Y->D causes 2.79 A P5 backbone switch vs 21EX."
+        ),
+    },
+    {
+        "id": "9XME",
+        "peptide": "AMDLGIDKV",
+        "category": "empirical_control",
+        "pdb_id": "9XME",
+        "release_date": "2026-09-23",
+        "resolution_angstrom": 2.04,
+        "anchors": "2;9",
+        "notes": (
+            "Post-2025 cutoff empirical control (UTP20 WT, J Struct Biol 2026); "
+            "rigid single-sub pair with 9X7U (0.14 A shift)."
+        ),
+    },
+    {
+        "id": "27EV",
+        "peptide": "GLDNHTILL",
+        "category": "empirical_control",
+        "pdb_id": "27EV",
+        "release_date": "2026-11-11",
+        "resolution_angstrom": 1.86,
+        "anchors": "2;9",
+        "notes": (
+            "Post-2025 cutoff empirical control (BHA 543-551, J Immunol 2026); "
+            "contains crystallographic P5-His altloc heterogeneity."
+        ),
+    },
+]
+
+PMHC_ENSEMBLE_TARGETS: list[dict[str, Any]] = PMHC_TARGETS + OPTION_A_2026_CONTROLS
+
+
+def select_targets(target_ids: list[str] | None = None) -> list[dict[str, Any]]:
+    """Return target dicts matching `target_ids` (defaulting to ['9X7U'])."""
+    wanted = ["9X7U"] if target_ids is None else [t.strip() for t in target_ids if t.strip()]
+    by_id = {t["id"]: t for t in PMHC_ENSEMBLE_TARGETS}
+    missing = [tid for tid in wanted if tid not in by_id]
+    if missing:
+        raise ValueError(f"Unknown target_id(s): {missing}. Available: {list(by_id)}")
+    return [by_id[tid] for tid in wanted]
+
