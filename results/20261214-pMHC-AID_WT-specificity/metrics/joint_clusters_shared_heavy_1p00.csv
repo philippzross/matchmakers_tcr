@@ -1,0 +1,6 @@
+joint_sh_cluster_id,total_n,aid_n,aid_pct,wt_n,wt_pct,medoid_target,medoid_tool,medoid_sample,mean_intra_sh_A
+0,134,54,67.5,80,100.0,AID,boltz2_xray,seed106_sample0,0.7231
+1,18,18,22.5,0,0.0,AID,protenix,seed107_sample0,0.7296
+2,6,6,7.5,0,0.0,AID,boltz2_md,seed202_sample0,0.9078
+3,1,1,1.25,0,0.0,AID,boltz2_xray,seed109_sample0,0.0
+4,1,1,1.25,0,0.0,AID,boltz2_md,seed204_sample1,0.0

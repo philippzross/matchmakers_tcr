@@ -1,0 +1,5 @@
+joint_cluster_id,total_n,aid_n,aid_pct,wt_n,wt_pct,aid_enrichment_diff_pct,medoid_target,medoid_tool,medoid_sample,mean_intra_ca_A,p5_height_A,p6_height_A,p7_height_A,p8_height_A,aid_boltz2_xray_n,wt_boltz2_xray_n,aid_boltz2_md_n,wt_boltz2_md_n,aid_protenix_n,wt_protenix_n,aid_esmfold2_n,wt_esmfold2_n
+0,145,67,83.75,78,97.5,-13.75,AID,boltz2_xray,seed103_sample1,0.5068,14.44,12.51,13.63,12.39,18,20,16,18,15,20,18,20
+1,8,6,7.5,2,2.5,5.0,AID,boltz2_md,seed210_sample1,0.52,13.86,12.14,13.68,12.29,0,0,4,2,0,0,2,0
+2,6,6,7.5,0,0.0,7.5,AID,protenix,seed104_sample0,0.5445,14.79,13.91,12.64,12.07,2,0,0,0,4,0,0,0
+3,1,1,1.25,0,0.0,1.25,AID,protenix,seed110_sample1,0.0,15.0,14.06,12.84,12.24,0,0,0,0,1,0,0,0

@@ -1,0 +1,5 @@
+tool,aid_medoid_c0,wt_medoid_c0,medoid_vs_medoid_ca_A,medoid_vs_medoid_shared_heavy_A,cross_ens_mean_ca_A,cross_ens_min_ca_A,cross_ens_mean_shared_heavy_A,aid_max_rmsf_ca_A,wt_max_rmsf_ca_A,aid_mean_plddt,wt_mean_plddt,aid_mean_iptm,wt_mean_iptm,aid_p8_tip_height_A,wt_p8_tip_height_A,aid_p8_hla_contacts,wt_p8_hla_contacts,medoid_per_pos_ca_A
+boltz2_xray,seed110_sample0,seed101_sample1,0.4211,0.7596,0.47,0.168,0.7853,0.7258,0.2107,97.89,97.62,0.9903,0.9904,15.429,12.811,18.05,19.8,"[0.066, 0.101, 0.148, 0.355, 0.403, 0.59, 0.636, 0.703, 0.153]"
+boltz2_md,seed204_sample1,seed205_sample1,0.6449,1.2234,0.7567,0.2895,1.2066,1.2234,0.6088,92.36,91.89,0.9051,0.9033,15.689,13.05,21.0,18.25,"[0.27, 0.208, 0.314, 0.456, 1.349, 0.937, 0.457, 0.62, 0.174]"
+protenix,seed107_sample0,seed102_sample0,0.8118,1.8265,0.6874,0.2044,1.4039,0.705,0.2839,96.82,97.06,0.9734,0.9733,15.412,13.001,21.15,17.9,"[0.07, 0.119, 0.111, 0.177, 0.843, 1.798, 1.29, 0.422, 0.285]"
+esmfold2,seed0_sample1,seed1_sample1,0.1623,0.1853,0.248,0.1062,0.4113,0.459,0.2375,91.94,94.59,0.971,0.9722,15.641,13.949,18.75,17.6,"[0.095, 0.078, 0.12, 0.209, 0.189, 0.139, 0.093, 0.309, 0.07]"

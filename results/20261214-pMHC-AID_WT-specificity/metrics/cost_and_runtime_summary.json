@@ -1,0 +1,41 @@
+{
+  "run_name": "20261214-pMHC-AID_WT-specificity",
+  "target_id": "AID_WT",
+  "n_raw_models": 80,
+  "n_min_models": 80,
+  "stage1_by_tool": {
+    "boltz2_xray": {
+      "n_workers": 1,
+      "sum_gpu_sec": 427.06,
+      "max_worker_sec": 427.06,
+      "cost_usd": 0.2315
+    },
+    "boltz2_md": {
+      "n_workers": 1,
+      "sum_gpu_sec": 489.11,
+      "max_worker_sec": 489.11,
+      "cost_usd": 0.2651
+    },
+    "protenix": {
+      "n_workers": 2,
+      "sum_gpu_sec": 800.95,
+      "max_worker_sec": 546.1,
+      "cost_usd": 0.4341
+    },
+    "esmfold2": {
+      "n_workers": 1,
+      "sum_gpu_sec": 625.87,
+      "max_worker_sec": 625.87,
+      "cost_usd": 0.1389
+    }
+  },
+  "stage1_total_cost_usd": 1.0696,
+  "stage1_parallel_wall_sec": 625.87,
+  "stage2_openmm": {
+    "n_workers": 2,
+    "sum_gpu_sec": 375.47,
+    "max_worker_sec": 197.28,
+    "cost_usd": 0.0834
+  },
+  "grand_total_cost_usd": 1.153
+}

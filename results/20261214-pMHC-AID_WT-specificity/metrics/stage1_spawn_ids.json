@@ -1,0 +1,27 @@
+[
+  {
+    "shard_id": "boltz2_xray_w0",
+    "tool": "boltz2_xray",
+    "fc_id": "fc-01M9SKZCV3SR3KYQSXW1KYTJCG"
+  },
+  {
+    "shard_id": "boltz2_md_w0",
+    "tool": "boltz2_md",
+    "fc_id": "fc-01M9SKZD5PCY0AG3MK6MJVEKWG"
+  },
+  {
+    "shard_id": "protenix_full_w0",
+    "tool": "protenix",
+    "fc_id": "fc-01M9SKZDHJ6QNEGAWRC88CBTCW"
+  },
+  {
+    "shard_id": "protenix_sub_w0",
+    "tool": "protenix",
+    "fc_id": "fc-01M9SKZDV25D19PC28073JPHH9"
+  },
+  {
+    "shard_id": "esmfold2_w0",
+    "tool": "esmfold2",
+    "fc_id": "fc-01M9SKZDZ3NKTTEHBVW9KT8P2Z"
+  }
+]

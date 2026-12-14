@@ -112,9 +112,11 @@ def spawn_stage1(
     esm_seeds = list(range(n_seeds))
 
     shard_specs: list[tuple[str, str, Any]] = []
+    n_boltz_workers = 1 if len(targets) == 1 else 2
+    n_prot_sub_workers = 1 if len(targets) == 1 else 2
+    n_esm_workers = 1 if len(targets) == 1 else 3
 
-    # 2 workers per Boltz-2 mode (same number of CLI calls -> zero extra load cost, 2x faster)
-    for w_i, sc in enumerate(_chunk_list(xray_seeds, 2)):
+    for w_i, sc in enumerate(_chunk_list(xray_seeds, n_boltz_workers)):
         shard_specs.append(
             (
                 f"boltz2_xray_w{w_i}",
@@ -133,7 +135,7 @@ def spawn_stage1(
                 ),
             )
         )
-    for w_i, sc in enumerate(_chunk_list(md_seeds, 2)):
+    for w_i, sc in enumerate(_chunk_list(md_seeds, n_boltz_workers)):
         shard_specs.append(
             (
                 f"boltz2_md_w{w_i}",
@@ -153,7 +155,6 @@ def spawn_stage1(
             )
         )
 
-    # 3 workers for Protenix: 1 for full-MSA seeds + 2 for subsampled-512 seeds (zero extra loads)
     shard_specs.append(
         (
             "protenix_full_w0",
@@ -170,7 +171,7 @@ def spawn_stage1(
             ),
         )
     )
-    for w_i, sc in enumerate(_chunk_list(prot_sub_seeds, 2)):
+    for w_i, sc in enumerate(_chunk_list(prot_sub_seeds, n_prot_sub_workers)):
         shard_specs.append(
             (
                 f"protenix_sub_w{w_i}",
@@ -188,8 +189,7 @@ def spawn_stage1(
             )
         )
 
-    # 3 L4 workers for ESMFold2 (fast ~13-14 min wall clock; ~$0.08 extra load overhead total)
-    for w_i, sc in enumerate(_chunk_list(esm_seeds, 3)):
+    for w_i, sc in enumerate(_chunk_list(esm_seeds, n_esm_workers)):
         shard_specs.append(
             (
                 f"esmfold2_w{w_i}",

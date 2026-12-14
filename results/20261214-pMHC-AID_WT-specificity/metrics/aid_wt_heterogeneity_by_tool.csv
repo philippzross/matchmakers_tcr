@@ -1,0 +1,5 @@
+target_id,tool,n_models,mean_pair_ca_A,max_pair_ca_A,mean_pair_heavy_A,max_pair_heavy_A,mean_pep_rmsf_ca_A,max_pep_rmsf_ca_A,peak_rmsf_pos,n_cl_ca_0p50,n_cl_ca_0p75,top1_frac_ca_0p75,n_cl_h_1p00,n_cl_h_1p25,entropy_h_1p00,medoid_c0_sample
+AID_WT,boltz2_xray,20,0.1858,0.3238,0.4305,0.7496,0.1198,0.2107,P9,1,1,1.0,1,1,-0.0,seed101_sample1
+AID_WT,boltz2_md,20,0.4658,0.8919,0.799,1.4965,0.3086,0.6088,P5,2,1,1.0,1,1,-0.0,seed205_sample1
+AID_WT,protenix,20,0.2056,0.5187,0.2841,0.5988,0.1339,0.2839,P5,1,1,1.0,1,1,-0.0,seed102_sample0
+AID_WT,esmfold2,20,0.1623,0.2796,0.3353,0.5179,0.1029,0.2375,P9,1,1,1.0,1,1,-0.0,seed1_sample1

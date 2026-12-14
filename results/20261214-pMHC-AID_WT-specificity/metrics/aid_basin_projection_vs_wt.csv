@@ -1,0 +1,4 @@
+aid_basin_id,aid_cluster_size,medoid_tool,medoid_sample,aid_within_0p75A_n,wt_within_0p75A_n,aid_within_0p50A_n,wt_within_0p50A_n,wt_min_dist_A,wt_median_dist_A,aid_median_dist_A,p5_height_A,p6_height_A,p7_height_A
+C0,67,boltz2_xray,seed104_sample1,58,80,48,75,0.1791,0.3446,0.3704,14.39,12.47,13.66
+C1,6,protenix,seed104_sample0,21,0,14,0,0.8128,0.9311,0.9362,14.79,13.91,12.64
+C2,6,boltz2_md,seed207_sample0,46,58,25,27,0.3838,0.6385,0.6056,13.67,11.96,13.63

@@ -1,0 +1,262 @@
+{
+  "tool": "esmfold2",
+  "model_name": "biohub/ESMFold2.1",
+  "training_cutoff": "2021-09-30",
+  "includes_b2m": true,
+  "uses_msa": false,
+  "kernel_backend": "fused",
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "num_loops": 20,
+  "num_sampling_steps": 200,
+  "num_diffusion_samples": 2,
+  "gpu": "NVIDIA L4, 23034 MiB",
+  "gpu_tier": "L4",
+  "peak_vram_gb": 8.97,
+  "gpu_rate_usd_per_sec": 0.000222,
+  "weights_precached": true,
+  "model_load_sec": 164.65,
+  "inference_sec": 453.74,
+  "elapsed_sec": 625.87,
+  "estimated_cost_usd": 0.1389,
+  "targets": {
+    "AID_WT": {
+      "peptide": "AIDAALTSV",
+      "n_samples": 20,
+      "samples": [
+        {
+          "sample_id": "seed0_sample0",
+          "file": "seed0_sample0.cif",
+          "seed": 0,
+          "sample_idx": 0,
+          "ranking_score": 0.9716,
+          "ptm": 0.9695,
+          "iptm": 0.9722,
+          "global_plddt": 95.013,
+          "peptide_plddt": 94.581
+        },
+        {
+          "sample_id": "seed0_sample1",
+          "file": "seed0_sample1.cif",
+          "seed": 0,
+          "sample_idx": 1,
+          "ranking_score": 0.9721,
+          "ptm": 0.9702,
+          "iptm": 0.9725,
+          "global_plddt": 95.169,
+          "peptide_plddt": 94.679
+        },
+        {
+          "sample_id": "seed1_sample0",
+          "file": "seed1_sample0.cif",
+          "seed": 1,
+          "sample_idx": 0,
+          "ranking_score": 0.9719,
+          "ptm": 0.9702,
+          "iptm": 0.9723,
+          "global_plddt": 95.229,
+          "peptide_plddt": 94.524
+        },
+        {
+          "sample_id": "seed1_sample1",
+          "file": "seed1_sample1.cif",
+          "seed": 1,
+          "sample_idx": 1,
+          "ranking_score": 0.9721,
+          "ptm": 0.9704,
+          "iptm": 0.9725,
+          "global_plddt": 95.256,
+          "peptide_plddt": 94.5
+        },
+        {
+          "sample_id": "seed2_sample0",
+          "file": "seed2_sample0.cif",
+          "seed": 2,
+          "sample_idx": 0,
+          "ranking_score": 0.9717,
+          "ptm": 0.9701,
+          "iptm": 0.9721,
+          "global_plddt": 95.216,
+          "peptide_plddt": 94.552
+        },
+        {
+          "sample_id": "seed2_sample1",
+          "file": "seed2_sample1.cif",
+          "seed": 2,
+          "sample_idx": 1,
+          "ranking_score": 0.9718,
+          "ptm": 0.9702,
+          "iptm": 0.9723,
+          "global_plddt": 95.225,
+          "peptide_plddt": 94.492
+        },
+        {
+          "sample_id": "seed3_sample0",
+          "file": "seed3_sample0.cif",
+          "seed": 3,
+          "sample_idx": 0,
+          "ranking_score": 0.9721,
+          "ptm": 0.9704,
+          "iptm": 0.9725,
+          "global_plddt": 95.25,
+          "peptide_plddt": 94.68
+        },
+        {
+          "sample_id": "seed3_sample1",
+          "file": "seed3_sample1.cif",
+          "seed": 3,
+          "sample_idx": 1,
+          "ranking_score": 0.9719,
+          "ptm": 0.9702,
+          "iptm": 0.9724,
+          "global_plddt": 95.22,
+          "peptide_plddt": 94.629
+        },
+        {
+          "sample_id": "seed4_sample0",
+          "file": "seed4_sample0.cif",
+          "seed": 4,
+          "sample_idx": 0,
+          "ranking_score": 0.9702,
+          "ptm": 0.9688,
+          "iptm": 0.9705,
+          "global_plddt": 95.051,
+          "peptide_plddt": 94.664
+        },
+        {
+          "sample_id": "seed4_sample1",
+          "file": "seed4_sample1.cif",
+          "seed": 4,
+          "sample_idx": 1,
+          "ranking_score": 0.9722,
+          "ptm": 0.9706,
+          "iptm": 0.9726,
+          "global_plddt": 95.284,
+          "peptide_plddt": 94.627
+        },
+        {
+          "sample_id": "seed5_sample0",
+          "file": "seed5_sample0.cif",
+          "seed": 5,
+          "sample_idx": 0,
+          "ranking_score": 0.9713,
+          "ptm": 0.9696,
+          "iptm": 0.9718,
+          "global_plddt": 95.107,
+          "peptide_plddt": 94.497
+        },
+        {
+          "sample_id": "seed5_sample1",
+          "file": "seed5_sample1.cif",
+          "seed": 5,
+          "sample_idx": 1,
+          "ranking_score": 0.9717,
+          "ptm": 0.9699,
+          "iptm": 0.9721,
+          "global_plddt": 95.184,
+          "peptide_plddt": 94.622
+        },
+        {
+          "sample_id": "seed6_sample0",
+          "file": "seed6_sample0.cif",
+          "seed": 6,
+          "sample_idx": 0,
+          "ranking_score": 0.972,
+          "ptm": 0.9704,
+          "iptm": 0.9724,
+          "global_plddt": 95.253,
+          "peptide_plddt": 94.577
+        },
+        {
+          "sample_id": "seed6_sample1",
+          "file": "seed6_sample1.cif",
+          "seed": 6,
+          "sample_idx": 1,
+          "ranking_score": 0.9719,
+          "ptm": 0.9703,
+          "iptm": 0.9723,
+          "global_plddt": 95.233,
+          "peptide_plddt": 94.527
+        },
+        {
+          "sample_id": "seed7_sample0",
+          "file": "seed7_sample0.cif",
+          "seed": 7,
+          "sample_idx": 0,
+          "ranking_score": 0.972,
+          "ptm": 0.9703,
+          "iptm": 0.9724,
+          "global_plddt": 95.255,
+          "peptide_plddt": 94.541
+        },
+        {
+          "sample_id": "seed7_sample1",
+          "file": "seed7_sample1.cif",
+          "seed": 7,
+          "sample_idx": 1,
+          "ranking_score": 0.972,
+          "ptm": 0.9702,
+          "iptm": 0.9724,
+          "global_plddt": 95.214,
+          "peptide_plddt": 94.641
+        },
+        {
+          "sample_id": "seed8_sample0",
+          "file": "seed8_sample0.cif",
+          "seed": 8,
+          "sample_idx": 0,
+          "ranking_score": 0.9717,
+          "ptm": 0.97,
+          "iptm": 0.9721,
+          "global_plddt": 95.227,
+          "peptide_plddt": 94.641
+        },
+        {
+          "sample_id": "seed8_sample1",
+          "file": "seed8_sample1.cif",
+          "seed": 8,
+          "sample_idx": 1,
+          "ranking_score": 0.972,
+          "ptm": 0.9704,
+          "iptm": 0.9724,
+          "global_plddt": 95.245,
+          "peptide_plddt": 94.644
+        },
+        {
+          "sample_id": "seed9_sample0",
+          "file": "seed9_sample0.cif",
+          "seed": 9,
+          "sample_idx": 0,
+          "ranking_score": 0.972,
+          "ptm": 0.9703,
+          "iptm": 0.9724,
+          "global_plddt": 95.248,
+          "peptide_plddt": 94.604
+        },
+        {
+          "sample_id": "seed9_sample1",
+          "file": "seed9_sample1.cif",
+          "seed": 9,
+          "sample_idx": 1,
+          "ranking_score": 0.972,
+          "ptm": 0.9702,
+          "iptm": 0.9724,
+          "global_plddt": 95.229,
+          "peptide_plddt": 94.613
+        }
+      ]
+    }
+  },
+  "n_workers": 1,
+  "max_worker_sec": 625.87
+}

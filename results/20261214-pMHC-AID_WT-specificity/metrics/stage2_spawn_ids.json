@@ -1,0 +1,12 @@
+[
+  {
+    "shard_id": "openmm_min_w0",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SMM331CSKZH2GTJPK4G8C6"
+  },
+  {
+    "shard_id": "openmm_min_w1",
+    "tool": "openmm_implicit",
+    "fc_id": "fc-01M9SMM38ZWPCJE8GAV9XFC4FG"
+  }
+]
