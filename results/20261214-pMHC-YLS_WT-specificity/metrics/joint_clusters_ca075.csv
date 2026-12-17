@@ -1,0 +1,2 @@
+joint_cluster_id,total_n,yls_n,yls_pct,wt_n,wt_pct,medoid_target,medoid_tool,medoid_sample,mean_intra_ca_A
+0,120,60,100.0,60,100.0,YLS,boltz2_xray,seed106_sample1,0.4274

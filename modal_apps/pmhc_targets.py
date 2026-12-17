@@ -112,6 +112,17 @@ PMHC_TARGETS: list[dict[str, Any]] = [
         "anchors": "2;9",
         "notes": "Wild-type human NUP210 420-428; differs from AID only at P8 (S vs F).",
     },
+    # Wild-type self-peptide control for Target #1 YLS (1 substitution at P7: N vs Y)
+    {
+        "id": "YLS_WT",
+        "peptide": "YLSGLNNLV",
+        "category": "specificity_control",
+        "pdb_id": None,
+        "release_date": None,
+        "resolution_angstrom": None,
+        "anchors": "2;9",
+        "notes": "Wild-type counterpart of YLS (YLSGLNYLV); differs only at P7 (N vs Y).",
+    },
     # Competition targets
     {
         "id": "YLS",

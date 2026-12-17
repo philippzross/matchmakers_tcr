@@ -87,11 +87,17 @@ def spawn_stage1(
     run_name: str,
     spawn_path: Path,
     *,
+    tools: tuple[str, ...] = TOOLS_4,
     n_seeds: int = 10,
     n_samples: int = 2,
 ) -> list[dict[str, Any]]:
-    """Spawn sharded Stage 1 workers across Boltz-2 (xray/md), Protenix, and ESMFold2."""
+    """Spawn sharded Stage 1 workers across the selected predictors."""
     stage_empirical_pdbs(targets, run_name)
+    active_tools = set(tools)
+    invalid = active_tools - set(TOOLS_4)
+    if invalid:
+        raise ValueError(f"Unknown tool(s): {sorted(invalid)}. Valid: {TOOLS_4}")
+
     msa_files = {
         fn: (LOCAL_MSA_DIR / fn).read_text(encoding="utf-8")
         for fn in ["heavy_unpaired.a3m", "heavy_paired.a3m", "b2m_unpaired.a3m", "b2m_paired.a3m"]
@@ -100,9 +106,21 @@ def spawn_stage1(
     existing: list[dict[str, Any]] = _load_json(spawn_path, [])
     existing_ids = {r["shard_id"] for r in existing}
 
-    fn_boltz = modal.Function.from_name("matchmakers-ensemble-boltz2", "run_boltz2_ensemble")
-    fn_prot = modal.Function.from_name("matchmakers-ensemble-protenix", "run_protenix_ensemble")
-    fn_esm = modal.Function.from_name("matchmakers-ensemble-esmfold2", "run_esmfold2_ensemble")
+    fn_boltz = (
+        modal.Function.from_name("matchmakers-ensemble-boltz2", "run_boltz2_ensemble")
+        if active_tools & {"boltz2_xray", "boltz2_md"}
+        else None
+    )
+    fn_prot = (
+        modal.Function.from_name("matchmakers-ensemble-protenix", "run_protenix_ensemble")
+        if "protenix" in active_tools
+        else None
+    )
+    fn_esm = (
+        modal.Function.from_name("matchmakers-ensemble-esmfold2", "run_esmfold2_ensemble")
+        if "esmfold2" in active_tools
+        else None
+    )
 
     xray_seeds = list(range(101, 101 + n_seeds))
     md_seeds = list(range(201, 201 + n_seeds))
@@ -116,95 +134,103 @@ def spawn_stage1(
     n_prot_sub_workers = 1 if len(targets) == 1 else 2
     n_esm_workers = 1 if len(targets) == 1 else 3
 
-    for w_i, sc in enumerate(_chunk_list(xray_seeds, n_boltz_workers)):
-        shard_specs.append(
-            (
-                f"boltz2_xray_w{w_i}",
-                "boltz2_xray",
-                lambda sc=sc: fn_boltz.spawn(
-                    targets,
-                    msa_files,
-                    run_name,
-                    sc,
-                    [],
-                    n_samples,
-                    3,
-                    200,
-                    ["boltz2_xray"],
-                    False,
-                ),
+    if "boltz2_xray" in active_tools:
+        assert fn_boltz is not None
+        for w_i, sc in enumerate(_chunk_list(xray_seeds, n_boltz_workers)):
+            shard_specs.append(
+                (
+                    f"boltz2_xray_w{w_i}",
+                    "boltz2_xray",
+                    lambda sc=sc: fn_boltz.spawn(
+                        targets,
+                        msa_files,
+                        run_name,
+                        sc,
+                        [],
+                        n_samples,
+                        3,
+                        200,
+                        ["boltz2_xray"],
+                        False,
+                    ),
+                )
             )
-        )
-    for w_i, sc in enumerate(_chunk_list(md_seeds, n_boltz_workers)):
-        shard_specs.append(
-            (
-                f"boltz2_md_w{w_i}",
-                "boltz2_md",
-                lambda sc=sc: fn_boltz.spawn(
-                    targets,
-                    msa_files,
-                    run_name,
-                    [],
-                    sc,
-                    n_samples,
-                    3,
-                    200,
-                    ["boltz2_md"],
-                    False,
-                ),
+    if "boltz2_md" in active_tools:
+        assert fn_boltz is not None
+        for w_i, sc in enumerate(_chunk_list(md_seeds, n_boltz_workers)):
+            shard_specs.append(
+                (
+                    f"boltz2_md_w{w_i}",
+                    "boltz2_md",
+                    lambda sc=sc: fn_boltz.spawn(
+                        targets,
+                        msa_files,
+                        run_name,
+                        [],
+                        sc,
+                        n_samples,
+                        3,
+                        200,
+                        ["boltz2_md"],
+                        False,
+                    ),
+                )
             )
-        )
 
-    shard_specs.append(
-        (
-            "protenix_full_w0",
-            "protenix",
-            lambda: fn_prot.spawn(
-                targets,
-                msa_files,
-                run_name,
-                "protenix_base_default_v1.0.0",
-                prot_full_seeds,
-                [],
-                n_samples,
-                False,
-            ),
-        )
-    )
-    for w_i, sc in enumerate(_chunk_list(prot_sub_seeds, n_prot_sub_workers)):
+    if "protenix" in active_tools:
+        assert fn_prot is not None
         shard_specs.append(
             (
-                f"protenix_sub_w{w_i}",
+                "protenix_full_w0",
                 "protenix",
-                lambda sc=sc: fn_prot.spawn(
+                lambda: fn_prot.spawn(
                     targets,
                     msa_files,
                     run_name,
                     "protenix_base_default_v1.0.0",
+                    prot_full_seeds,
                     [],
-                    sc,
                     n_samples,
                     False,
                 ),
             )
         )
+        for w_i, sc in enumerate(_chunk_list(prot_sub_seeds, n_prot_sub_workers)):
+            shard_specs.append(
+                (
+                    f"protenix_sub_w{w_i}",
+                    "protenix",
+                    lambda sc=sc: fn_prot.spawn(
+                        targets,
+                        msa_files,
+                        run_name,
+                        "protenix_base_default_v1.0.0",
+                        [],
+                        sc,
+                        n_samples,
+                        False,
+                    ),
+                )
+            )
 
-    for w_i, sc in enumerate(_chunk_list(esm_seeds, n_esm_workers)):
-        shard_specs.append(
-            (
-                f"esmfold2_w{w_i}",
-                "esmfold2",
-                lambda sc=sc: fn_esm.spawn(
-                    targets,
-                    run_name,
-                    sc,
-                    20,
-                    200,
-                    n_samples,
-                    False,
-                ),
+    if "esmfold2" in active_tools:
+        assert fn_esm is not None
+        for w_i, sc in enumerate(_chunk_list(esm_seeds, n_esm_workers)):
+            shard_specs.append(
+                (
+                    f"esmfold2_w{w_i}",
+                    "esmfold2",
+                    lambda sc=sc: fn_esm.spawn(
+                        targets,
+                        run_name,
+                        sc,
+                        20,
+                        200,
+                        n_samples,
+                        False,
+                    ),
+                )
             )
-        )
 
     newly = 0
     for shard_id, tool, launcher in shard_specs:
@@ -302,6 +328,8 @@ def collect_stage1(
     spawn_path: Path,
     cache_path: Path,
     jobs_out_path: Path,
+    *,
+    tools: tuple[str, ...] = TOOLS_4,
 ) -> None:
     """Merge Stage 1 metadata across workers, upload to Modal, and generate Stage 2 manifest."""
     spawns: list[dict[str, Any]] = _load_json(spawn_path, [])
@@ -309,9 +337,11 @@ def collect_stage1(
     if pending:
         raise RuntimeError(f"Cannot collect Stage 1; pending: {[p['shard_id'] for p in pending]}")
 
-    by_tool: dict[str, list[dict[str, Any]]] = {t: [] for t in TOOLS_4}
+    by_tool: dict[str, list[dict[str, Any]]] = {t: [] for t in tools}
     for rec in spawns:
         tool = rec["tool"]
+        if tool not in by_tool:
+            continue
         res = cache[rec["shard_id"]]
         if "modes" in res:
             by_tool[tool].append(res["modes"][tool])
@@ -320,7 +350,7 @@ def collect_stage1(
 
     stage2_jobs: list[dict[str, Any]] = []
     stage1_cost_total = 0.0
-    for tool in TOOLS_4:
+    for tool in tools:
         chunks = by_tool[tool]
         if not chunks:
             raise RuntimeError(f"No shards found for tool {tool}")
@@ -469,6 +499,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Dispatch Stage 1 + Stage 2 pMHC ensemble runs")
     parser.add_argument("--run-name", default="20261214-pMHC-ensemble-run")
     parser.add_argument("--target-ids", default="21EX,27EV,YLS,AID")
+    parser.add_argument(
+        "--tools",
+        default=",".join(TOOLS_4),
+        help="Comma-separated predictor subset (e.g. boltz2_xray,boltz2_md,protenix).",
+    )
     parser.add_argument("--n-seeds", type=int, default=10)
     parser.add_argument("--n-samples", type=int, default=2)
     parser.add_argument("--stage2-batch-size", type=int, default=40)
@@ -482,6 +517,7 @@ def main() -> None:
     args = parser.parse_args()
 
     targets = select_targets(args.target_ids.split(","))
+    tools = tuple(t.strip() for t in args.tools.split(",") if t.strip())
     mdir = Path("results") / args.run_name / "metrics"
     s1_spawn = mdir / "stage1_spawn_ids.json"
     s1_cache = mdir / "stage1_completed_cache.json"
@@ -495,13 +531,14 @@ def main() -> None:
             targets,
             args.run_name,
             s1_spawn,
+            tools=tools,
             n_seeds=args.n_seeds,
             n_samples=args.n_samples,
         )
     if args.stage1_wait:
         wait_for_shards(s1_spawn, s1_cache, label="Stage 1 Wait", timeout_sec=args.timeout_sec)
     if args.stage1_collect:
-        collect_stage1(targets, args.run_name, s1_spawn, s1_cache, s2_jobs)
+        collect_stage1(targets, args.run_name, s1_spawn, s1_cache, s2_jobs, tools=tools)
     if args.stage2_spawn:
         spawn_stage2(s2_jobs, s2_spawn, batch_size=args.stage2_batch_size)
     if args.stage2_wait:

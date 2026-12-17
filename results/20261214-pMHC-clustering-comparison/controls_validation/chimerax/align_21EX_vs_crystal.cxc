@@ -1,0 +1,73 @@
+# UCSF ChimeraX Session: 21EX (VVPYEPPEV) Empirical Crystal vs. Filtered P4-P8 Hierarchical Medoids (d=0.85 A)
+# Pre-aligned onto the empirical crystal HLA-A*02:01 alpha1-alpha2 groove (residues 1-180).
+set bgColor white
+lighting soft
+graphics silhouettes true
+
+# #1: Empirical Crystal Structure (21EX)
+open aligned_structures/21EX_crystal.cif
+rename #1 "21EX_Empirical_Crystal"
+hide #1 atoms
+hide #1 cartoons
+show #1/A,B cartoons
+color #1/A #d1d5db cartoons
+color #1/B #9ca3af cartoons
+transparency #1/A,B 35 cartoons
+show #1/C cartoons
+show #1/C atoms
+style #1/C stick
+size #1/C stickRadius 0.22
+color #1/C #111827
+color #1/C byhetero
+
+# #2: 21EX_M0_14pct_B2Xray_H48_2p48
+open aligned_structures/21EX_HierM0_boltz2_xray_seed103_sample1.cif
+rename #2 "21EX_M0_14pct_B2Xray_H48_2p48"
+hide #2 cartoons
+hide #2 atoms
+show #2/C cartoons
+show #2/C atoms
+style #2/C stick
+size #2/C stickRadius 0.16
+color #2/C #0072B2
+color #2/C byhetero
+
+# #3: 21EX_M1_10pct_B2Xray_H48_1p18_BEST
+open aligned_structures/21EX_HierM1_boltz2_xray_seed105_sample0.cif
+rename #3 "21EX_M1_10pct_B2Xray_H48_1p18_BEST"
+hide #3 cartoons
+hide #3 atoms
+show #3/C cartoons
+show #3/C atoms
+style #3/C stick
+size #3/C stickRadius 0.2
+color #3/C #D55E00
+color #3/C byhetero
+
+# #4: 21EX_M2_8pct_B2Xray_H48_2p30
+open aligned_structures/21EX_HierM2_boltz2_xray_seed108_sample0.cif
+rename #4 "21EX_M2_8pct_B2Xray_H48_2p30"
+hide #4 cartoons
+hide #4 atoms
+show #4/C cartoons
+show #4/C atoms
+style #4/C stick
+size #4/C stickRadius 0.16
+color #4/C #16A34A
+color #4/C byhetero
+
+# #5: 21EX_M3_6pct_Protenix_H48_2p52
+open aligned_structures/21EX_HierM3_protenix_seed106_sample0.cif
+rename #5 "21EX_M3_6pct_Protenix_H48_2p52"
+hide #5 cartoons
+hide #5 atoms
+show #5/C cartoons
+show #5/C atoms
+style #5/C stick
+size #5/C stickRadius 0.16
+color #5/C #A21CAF
+color #5/C byhetero
+
+# Emphasize key distinguishing residue P4
+size #2-5/C:4 stickRadius 0.24
+view #1/C pad 0.25

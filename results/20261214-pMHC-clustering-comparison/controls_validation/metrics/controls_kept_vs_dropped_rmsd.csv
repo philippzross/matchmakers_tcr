@@ -1,0 +1,5 @@
+control,space,setting,kept_n,dropped_n,kept_med_ca_A,dropped_med_ca_A,kept_mean_ca_A,dropped_mean_ca_A,mwu_p_ca,kept_med_p48_A,dropped_med_p48_A,kept_mean_p48_A,dropped_mean_p48_A,mwu_p_p48,kept_mean_p19_A,dropped_mean_p19_A,quarantined_in_dropped
+21EX,heavy_p1_9,d=1.30Å,51,29,0.807,0.998,0.899,0.99,0.18121,2.506,2.748,2.387,2.61,0.0249,1.979,2.101,1
+21EX,heavy_p4_8,d=0.85Å,30,50,0.754,1.006,0.788,1.018,0.00028,2.47,2.713,2.185,2.637,7e-05,1.816,2.147,1
+27EV,heavy_p1_9,d=0.90Å,53,27,0.532,0.946,0.535,0.893,0.0,1.588,2.167,1.591,2.047,0.0,1.268,1.662,0
+27EV,heavy_p4_8,d=0.85Å,48,32,0.534,0.852,0.533,0.841,0.0,1.599,2.041,1.597,1.968,4e-05,1.271,1.597,0

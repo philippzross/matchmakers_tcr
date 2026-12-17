@@ -1,0 +1,1836 @@
+{
+  "boltz2_xray_w0": {
+    "total_elapsed_sec": 449.59,
+    "modes": {
+      "boltz2_xray": {
+        "tool": "boltz2_xray",
+        "model_name": "boltz2",
+        "training_cutoff": "2023-06-01",
+        "includes_b2m": true,
+        "uses_msa": true,
+        "method_conditioning": "x-ray diffraction",
+        "step_scale": 1.5,
+        "num_subsampled_msa": 1024,
+        "seeds": [
+          101,
+          102,
+          103,
+          104,
+          105,
+          106,
+          107,
+          108,
+          109,
+          110
+        ],
+        "diffusion_samples_per_seed": 2,
+        "recycling_steps": 3,
+        "sampling_steps": 200,
+        "msa_stats": {
+          "heavy": {
+            "total_rows": 8192,
+            "paired_rows": 1406,
+            "unpaired_rows": 6785
+          },
+          "b2m": {
+            "total_rows": 6254,
+            "paired_rows": 1336,
+            "unpaired_rows": 4917
+          }
+        },
+        "gpu": "NVIDIA L40S, 46068 MiB",
+        "gpu_tier": "L40S",
+        "gpu_rate_usd_per_sec": 0.000542,
+        "weights_precached": true,
+        "elapsed_sec": 449.06,
+        "estimated_cost_usd": 0.2434,
+        "targets": {
+          "YLS_WT": {
+            "peptide": "YLSGLNNLV",
+            "n_samples": 20,
+            "samples": [
+              {
+                "sample_id": "seed101_sample0",
+                "file": "seed101_sample0.cif",
+                "seed": 101,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9821335077285767,
+                "ptm": 0.9870461225509644,
+                "iptm": 0.9885342121124268,
+                "protein_iptm": 0.9885342121124268,
+                "global_plddt": 98.053,
+                "peptide_plddt": 98.007,
+                "chains_present": {
+                  "0": 0.9854761958122253,
+                  "1": 0.9959352016448975,
+                  "2": 0.9951561689376831
+                },
+                "pae_pep_mhc": 2.0134,
+                "pae_mhc_pep": 1.7058,
+                "pae_pep_mean": 0.5275
+              },
+              {
+                "sample_id": "seed101_sample1",
+                "file": "seed101_sample1.cif",
+                "seed": 101,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9812307357788086,
+                "ptm": 0.9839557409286499,
+                "iptm": 0.9856328368186951,
+                "protein_iptm": 0.9856328368186951,
+                "global_plddt": 98.013,
+                "peptide_plddt": 97.951,
+                "chains_present": {
+                  "0": 0.9820727705955505,
+                  "1": 0.9948990345001221,
+                  "2": 0.993455708026886
+                },
+                "pae_pep_mhc": 2.3507,
+                "pae_mhc_pep": 1.8974,
+                "pae_pep_mean": 0.6152
+              },
+              {
+                "sample_id": "seed102_sample0",
+                "file": "seed102_sample0.cif",
+                "seed": 102,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9815568327903748,
+                "ptm": 0.9846283197402954,
+                "iptm": 0.9864547252655029,
+                "protein_iptm": 0.9864547252655029,
+                "global_plddt": 98.033,
+                "peptide_plddt": 98.021,
+                "chains_present": {
+                  "0": 0.9830251336097717,
+                  "1": 0.9951350688934326,
+                  "2": 0.9941137433052063
+                },
+                "pae_pep_mhc": 2.2728,
+                "pae_mhc_pep": 1.885,
+                "pae_pep_mean": 0.5885
+              },
+              {
+                "sample_id": "seed102_sample1",
+                "file": "seed102_sample1.cif",
+                "seed": 102,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9797636866569519,
+                "ptm": 0.9830824136734009,
+                "iptm": 0.9852047562599182,
+                "protein_iptm": 0.9852047562599182,
+                "global_plddt": 97.84,
+                "peptide_plddt": 97.934,
+                "chains_present": {
+                  "0": 0.9812624454498291,
+                  "1": 0.9946568012237549,
+                  "2": 0.9936354160308838
+                },
+                "pae_pep_mhc": 2.3564,
+                "pae_mhc_pep": 1.9945,
+                "pae_pep_mean": 0.6076
+              },
+              {
+                "sample_id": "seed103_sample0",
+                "file": "seed103_sample0.cif",
+                "seed": 103,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9809571504592896,
+                "ptm": 0.9870744347572327,
+                "iptm": 0.9885182976722717,
+                "protein_iptm": 0.9885182976722717,
+                "global_plddt": 97.907,
+                "peptide_plddt": 97.915,
+                "chains_present": {
+                  "0": 0.9860000014305115,
+                  "1": 0.9958754777908325,
+                  "2": 0.9948893785476685
+                },
+                "pae_pep_mhc": 2.062,
+                "pae_mhc_pep": 1.6549,
+                "pae_pep_mean": 0.5488
+              },
+              {
+                "sample_id": "seed103_sample1",
+                "file": "seed103_sample1.cif",
+                "seed": 103,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.980429470539093,
+                "ptm": 0.9815207719802856,
+                "iptm": 0.9837815761566162,
+                "protein_iptm": 0.9837815761566162,
+                "global_plddt": 97.959,
+                "peptide_plddt": 97.969,
+                "chains_present": {
+                  "0": 0.979094922542572,
+                  "1": 0.9942747950553894,
+                  "2": 0.9926636815071106
+                },
+                "pae_pep_mhc": 2.566,
+                "pae_mhc_pep": 2.0931,
+                "pae_pep_mean": 0.66
+              },
+              {
+                "sample_id": "seed104_sample0",
+                "file": "seed104_sample0.cif",
+                "seed": 104,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9809581637382507,
+                "ptm": 0.9866763353347778,
+                "iptm": 0.9883244037628174,
+                "protein_iptm": 0.9883244037628174,
+                "global_plddt": 97.912,
+                "peptide_plddt": 97.862,
+                "chains_present": {
+                  "0": 0.9854046106338501,
+                  "1": 0.995816707611084,
+                  "2": 0.9948471784591675
+                },
+                "pae_pep_mhc": 2.1341,
+                "pae_mhc_pep": 1.6931,
+                "pae_pep_mean": 0.5582
+              },
+              {
+                "sample_id": "seed104_sample1",
+                "file": "seed104_sample1.cif",
+                "seed": 104,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.980320394039154,
+                "ptm": 0.9774072170257568,
+                "iptm": 0.9801468849182129,
+                "protein_iptm": 0.9801468849182129,
+                "global_plddt": 98.036,
+                "peptide_plddt": 98.032,
+                "chains_present": {
+                  "0": 0.9748707413673401,
+                  "1": 0.9930740594863892,
+                  "2": 0.9913726449012756
+                },
+                "pae_pep_mhc": 2.7715,
+                "pae_mhc_pep": 2.3273,
+                "pae_pep_mean": 0.7143
+              },
+              {
+                "sample_id": "seed105_sample0",
+                "file": "seed105_sample0.cif",
+                "seed": 105,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9809605479240417,
+                "ptm": 0.9879539012908936,
+                "iptm": 0.9891989827156067,
+                "protein_iptm": 0.9891989827156067,
+                "global_plddt": 97.89,
+                "peptide_plddt": 97.863,
+                "chains_present": {
+                  "0": 0.9868062138557434,
+                  "1": 0.9961519241333008,
+                  "2": 0.9954189658164978
+                },
+                "pae_pep_mhc": 1.9643,
+                "pae_mhc_pep": 1.6767,
+                "pae_pep_mean": 0.5153
+              },
+              {
+                "sample_id": "seed105_sample1",
+                "file": "seed105_sample1.cif",
+                "seed": 105,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9805570840835571,
+                "ptm": 0.9827728867530823,
+                "iptm": 0.9848847985267639,
+                "protein_iptm": 0.9848847985267639,
+                "global_plddt": 97.948,
+                "peptide_plddt": 97.894,
+                "chains_present": {
+                  "0": 0.9800153374671936,
+                  "1": 0.9945573210716248,
+                  "2": 0.9928680062294006
+                },
+                "pae_pep_mhc": 2.4895,
+                "pae_mhc_pep": 2.0384,
+                "pae_pep_mean": 0.6467
+              },
+              {
+                "sample_id": "seed106_sample0",
+                "file": "seed106_sample0.cif",
+                "seed": 106,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9825975298881531,
+                "ptm": 0.9891387820243835,
+                "iptm": 0.9903082847595215,
+                "protein_iptm": 0.9903082847595215,
+                "global_plddt": 98.067,
+                "peptide_plddt": 98.008,
+                "chains_present": {
+                  "0": 0.9881689548492432,
+                  "1": 0.9965363144874573,
+                  "2": 0.9957711100578308
+                },
+                "pae_pep_mhc": 1.8279,
+                "pae_mhc_pep": 1.5088,
+                "pae_pep_mean": 0.4934
+              },
+              {
+                "sample_id": "seed106_sample1",
+                "file": "seed106_sample1.cif",
+                "seed": 106,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9812331199645996,
+                "ptm": 0.985314130783081,
+                "iptm": 0.9871574640274048,
+                "protein_iptm": 0.9871574640274048,
+                "global_plddt": 97.975,
+                "peptide_plddt": 97.957,
+                "chains_present": {
+                  "0": 0.9840212464332581,
+                  "1": 0.9954125881195068,
+                  "2": 0.9943779706954956
+                },
+                "pae_pep_mhc": 2.2166,
+                "pae_mhc_pep": 1.7993,
+                "pae_pep_mean": 0.5815
+              },
+              {
+                "sample_id": "seed107_sample0",
+                "file": "seed107_sample0.cif",
+                "seed": 107,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9814369082450867,
+                "ptm": 0.9869236350059509,
+                "iptm": 0.9884948134422302,
+                "protein_iptm": 0.9884948134422302,
+                "global_plddt": 97.967,
+                "peptide_plddt": 97.918,
+                "chains_present": {
+                  "0": 0.9854542016983032,
+                  "1": 0.9958980679512024,
+                  "2": 0.9951220750808716
+                },
+                "pae_pep_mhc": 2.0173,
+                "pae_mhc_pep": 1.712,
+                "pae_pep_mean": 0.5314
+              },
+              {
+                "sample_id": "seed107_sample1",
+                "file": "seed107_sample1.cif",
+                "seed": 107,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9809150099754333,
+                "ptm": 0.983210563659668,
+                "iptm": 0.9852492213249207,
+                "protein_iptm": 0.9852492213249207,
+                "global_plddt": 97.983,
+                "peptide_plddt": 97.963,
+                "chains_present": {
+                  "0": 0.9813554286956787,
+                  "1": 0.9946910738945007,
+                  "2": 0.993699312210083
+                },
+                "pae_pep_mhc": 2.3699,
+                "pae_mhc_pep": 2.017,
+                "pae_pep_mean": 0.6111
+              },
+              {
+                "sample_id": "seed108_sample0",
+                "file": "seed108_sample0.cif",
+                "seed": 108,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9821540713310242,
+                "ptm": 0.9876981377601624,
+                "iptm": 0.9889521598815918,
+                "protein_iptm": 0.9889521598815918,
+                "global_plddt": 98.045,
+                "peptide_plddt": 97.963,
+                "chains_present": {
+                  "0": 0.9864557385444641,
+                  "1": 0.9959324598312378,
+                  "2": 0.99521404504776
+                },
+                "pae_pep_mhc": 2.0545,
+                "pae_mhc_pep": 1.687,
+                "pae_pep_mean": 0.535
+              },
+              {
+                "sample_id": "seed108_sample1",
+                "file": "seed108_sample1.cif",
+                "seed": 108,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9801530241966248,
+                "ptm": 0.9788410663604736,
+                "iptm": 0.9815922975540161,
+                "protein_iptm": 0.9815922975540161,
+                "global_plddt": 97.979,
+                "peptide_plddt": 97.898,
+                "chains_present": {
+                  "0": 0.9766467213630676,
+                  "1": 0.9934590458869934,
+                  "2": 0.9919121861457825
+                },
+                "pae_pep_mhc": 2.711,
+                "pae_mhc_pep": 2.2278,
+                "pae_pep_mean": 0.6979
+              },
+              {
+                "sample_id": "seed109_sample0",
+                "file": "seed109_sample0.cif",
+                "seed": 109,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9808320999145508,
+                "ptm": 0.9880273938179016,
+                "iptm": 0.9892962574958801,
+                "protein_iptm": 0.9892962574958801,
+                "global_plddt": 97.872,
+                "peptide_plddt": 97.785,
+                "chains_present": {
+                  "0": 0.9870012998580933,
+                  "1": 0.9962043166160583,
+                  "2": 0.9953983426094055
+                },
+                "pae_pep_mhc": 1.962,
+                "pae_mhc_pep": 1.6291,
+                "pae_pep_mean": 0.519
+              },
+              {
+                "sample_id": "seed109_sample1",
+                "file": "seed109_sample1.cif",
+                "seed": 109,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9803844690322876,
+                "ptm": 0.9799556136131287,
+                "iptm": 0.9822617173194885,
+                "protein_iptm": 0.9822617173194885,
+                "global_plddt": 97.991,
+                "peptide_plddt": 97.944,
+                "chains_present": {
+                  "0": 0.977666437625885,
+                  "1": 0.9937499761581421,
+                  "2": 0.9923818707466125
+                },
+                "pae_pep_mhc": 2.6016,
+                "pae_mhc_pep": 2.1877,
+                "pae_pep_mean": 0.6718
+              },
+              {
+                "sample_id": "seed110_sample0",
+                "file": "seed110_sample0.cif",
+                "seed": 110,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9820920825004578,
+                "ptm": 0.9889945387840271,
+                "iptm": 0.9901439547538757,
+                "protein_iptm": 0.9901439547538757,
+                "global_plddt": 98.008,
+                "peptide_plddt": 97.929,
+                "chains_present": {
+                  "0": 0.9880837202072144,
+                  "1": 0.9965079426765442,
+                  "2": 0.9955977201461792
+                },
+                "pae_pep_mhc": 1.9533,
+                "pae_mhc_pep": 1.5235,
+                "pae_pep_mean": 0.5187
+              },
+              {
+                "sample_id": "seed110_sample1",
+                "file": "seed110_sample1.cif",
+                "seed": 110,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "x-ray diffraction",
+                "step_scale": 1.5,
+                "num_subsampled_msa": 1024,
+                "ranking_score": 0.9806268811225891,
+                "ptm": 0.9790596961975098,
+                "iptm": 0.9810745120048523,
+                "protein_iptm": 0.9810745120048523,
+                "global_plddt": 98.052,
+                "peptide_plddt": 98.046,
+                "chains_present": {
+                  "0": 0.9765999913215637,
+                  "1": 0.9933357834815979,
+                  "2": 0.992101788520813
+                },
+                "pae_pep_mhc": 2.6449,
+                "pae_mhc_pep": 2.271,
+                "pae_pep_mean": 0.681
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "boltz2_md_w0": {
+    "total_elapsed_sec": 447.9,
+    "modes": {
+      "boltz2_md": {
+        "tool": "boltz2_md",
+        "model_name": "boltz2",
+        "training_cutoff": "2023-06-01",
+        "includes_b2m": true,
+        "uses_msa": true,
+        "method_conditioning": "md",
+        "step_scale": 1.2,
+        "num_subsampled_msa": 512,
+        "seeds": [
+          201,
+          202,
+          203,
+          204,
+          205,
+          206,
+          207,
+          208,
+          209,
+          210
+        ],
+        "diffusion_samples_per_seed": 2,
+        "recycling_steps": 3,
+        "sampling_steps": 200,
+        "msa_stats": {
+          "heavy": {
+            "total_rows": 8192,
+            "paired_rows": 1406,
+            "unpaired_rows": 6785
+          },
+          "b2m": {
+            "total_rows": 6254,
+            "paired_rows": 1336,
+            "unpaired_rows": 4917
+          }
+        },
+        "gpu": "NVIDIA L40S, 46068 MiB",
+        "gpu_tier": "L40S",
+        "gpu_rate_usd_per_sec": 0.000542,
+        "weights_precached": true,
+        "elapsed_sec": 447.37,
+        "estimated_cost_usd": 0.2425,
+        "targets": {
+          "YLS_WT": {
+            "peptide": "YLSGLNNLV",
+            "n_samples": 20,
+            "samples": [
+              {
+                "sample_id": "seed201_sample0",
+                "file": "seed201_sample0.cif",
+                "seed": 201,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9261806607246399,
+                "ptm": 0.8883441686630249,
+                "iptm": 0.884566068649292,
+                "protein_iptm": 0.884566068649292,
+                "global_plddt": 93.658,
+                "peptide_plddt": 96.388,
+                "chains_present": {
+                  "0": 0.8825401663780212,
+                  "1": 0.9700939059257507,
+                  "2": 0.9680086970329285
+                },
+                "pae_pep_mhc": 5.5039,
+                "pae_mhc_pep": 5.0379,
+                "pae_pep_mean": 1.3054
+              },
+              {
+                "sample_id": "seed201_sample1",
+                "file": "seed201_sample1.cif",
+                "seed": 201,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9223954081535339,
+                "ptm": 0.8928002715110779,
+                "iptm": 0.8792848587036133,
+                "protein_iptm": 0.8792848587036133,
+                "global_plddt": 93.317,
+                "peptide_plddt": 96.335,
+                "chains_present": {
+                  "0": 0.8860870003700256,
+                  "1": 0.9692391157150269,
+                  "2": 0.9670800566673279
+                },
+                "pae_pep_mhc": 5.4503,
+                "pae_mhc_pep": 5.1229,
+                "pae_pep_mean": 1.3096
+              },
+              {
+                "sample_id": "seed202_sample0",
+                "file": "seed202_sample0.cif",
+                "seed": 202,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9372963905334473,
+                "ptm": 0.9157454967498779,
+                "iptm": 0.9121700525283813,
+                "protein_iptm": 0.9121700525283813,
+                "global_plddt": 94.358,
+                "peptide_plddt": 96.755,
+                "chains_present": {
+                  "0": 0.9130522012710571,
+                  "1": 0.9743804335594177,
+                  "2": 0.973491907119751
+                },
+                "pae_pep_mhc": 4.8429,
+                "pae_mhc_pep": 4.3975,
+                "pae_pep_mean": 1.1681
+              },
+              {
+                "sample_id": "seed202_sample1",
+                "file": "seed202_sample1.cif",
+                "seed": 202,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9306926727294922,
+                "ptm": 0.896603524684906,
+                "iptm": 0.887977123260498,
+                "protein_iptm": 0.887977123260498,
+                "global_plddt": 94.137,
+                "peptide_plddt": 96.582,
+                "chains_present": {
+                  "0": 0.8941125273704529,
+                  "1": 0.9709635376930237,
+                  "2": 0.9679436683654785
+                },
+                "pae_pep_mhc": 5.3315,
+                "pae_mhc_pep": 4.8769,
+                "pae_pep_mean": 1.2878
+              },
+              {
+                "sample_id": "seed203_sample0",
+                "file": "seed203_sample0.cif",
+                "seed": 203,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9336511492729187,
+                "ptm": 0.9030258655548096,
+                "iptm": 0.9005061388015747,
+                "protein_iptm": 0.9005061388015747,
+                "global_plddt": 94.194,
+                "peptide_plddt": 96.66,
+                "chains_present": {
+                  "0": 0.8996985554695129,
+                  "1": 0.9720775485038757,
+                  "2": 0.9680333733558655
+                },
+                "pae_pep_mhc": 5.389,
+                "pae_mhc_pep": 4.7433,
+                "pae_pep_mean": 1.3123
+              },
+              {
+                "sample_id": "seed203_sample1",
+                "file": "seed203_sample1.cif",
+                "seed": 203,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9333948493003845,
+                "ptm": 0.9104242324829102,
+                "iptm": 0.9039211869239807,
+                "protein_iptm": 0.9039211869239807,
+                "global_plddt": 94.076,
+                "peptide_plddt": 96.429,
+                "chains_present": {
+                  "0": 0.9061810970306396,
+                  "1": 0.9741489291191101,
+                  "2": 0.9706946611404419
+                },
+                "pae_pep_mhc": 4.9764,
+                "pae_mhc_pep": 4.4878,
+                "pae_pep_mean": 1.2489
+              },
+              {
+                "sample_id": "seed204_sample0",
+                "file": "seed204_sample0.cif",
+                "seed": 204,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9368711709976196,
+                "ptm": 0.9091430902481079,
+                "iptm": 0.9031254649162292,
+                "protein_iptm": 0.9031254649162292,
+                "global_plddt": 94.531,
+                "peptide_plddt": 96.623,
+                "chains_present": {
+                  "0": 0.9072542786598206,
+                  "1": 0.974062442779541,
+                  "2": 0.9688817262649536
+                },
+                "pae_pep_mhc": 5.3226,
+                "pae_mhc_pep": 4.5856,
+                "pae_pep_mean": 1.3037
+              },
+              {
+                "sample_id": "seed204_sample1",
+                "file": "seed204_sample1.cif",
+                "seed": 204,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.933475911617279,
+                "ptm": 0.9004459977149963,
+                "iptm": 0.8981801271438599,
+                "protein_iptm": 0.8981801271438599,
+                "global_plddt": 94.23,
+                "peptide_plddt": 96.65,
+                "chains_present": {
+                  "0": 0.895125150680542,
+                  "1": 0.971337616443634,
+                  "2": 0.9665183424949646
+                },
+                "pae_pep_mhc": 5.4224,
+                "pae_mhc_pep": 4.8265,
+                "pae_pep_mean": 1.3186
+              },
+              {
+                "sample_id": "seed205_sample0",
+                "file": "seed205_sample0.cif",
+                "seed": 205,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9350678324699402,
+                "ptm": 0.9122207760810852,
+                "iptm": 0.9109267592430115,
+                "protein_iptm": 0.9109267592430115,
+                "global_plddt": 94.11,
+                "peptide_plddt": 96.555,
+                "chains_present": {
+                  "0": 0.9071062803268433,
+                  "1": 0.9733113050460815,
+                  "2": 0.9691187739372253
+                },
+                "pae_pep_mhc": 5.1838,
+                "pae_mhc_pep": 4.4763,
+                "pae_pep_mean": 1.2923
+              },
+              {
+                "sample_id": "seed205_sample1",
+                "file": "seed205_sample1.cif",
+                "seed": 205,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9344599843025208,
+                "ptm": 0.9093808531761169,
+                "iptm": 0.9043999910354614,
+                "protein_iptm": 0.9043999910354614,
+                "global_plddt": 94.197,
+                "peptide_plddt": 96.682,
+                "chains_present": {
+                  "0": 0.9043455719947815,
+                  "1": 0.9738627076148987,
+                  "2": 0.9705789685249329
+                },
+                "pae_pep_mhc": 5.0889,
+                "pae_mhc_pep": 4.5065,
+                "pae_pep_mean": 1.2423
+              },
+              {
+                "sample_id": "seed206_sample0",
+                "file": "seed206_sample0.cif",
+                "seed": 206,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9316099286079407,
+                "ptm": 0.9011262059211731,
+                "iptm": 0.8977048993110657,
+                "protein_iptm": 0.8977048993110657,
+                "global_plddt": 94.009,
+                "peptide_plddt": 96.566,
+                "chains_present": {
+                  "0": 0.8989869952201843,
+                  "1": 0.9712697863578796,
+                  "2": 0.9691652059555054
+                },
+                "pae_pep_mhc": 5.23,
+                "pae_mhc_pep": 4.7346,
+                "pae_pep_mean": 1.2838
+              },
+              {
+                "sample_id": "seed206_sample1",
+                "file": "seed206_sample1.cif",
+                "seed": 206,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9286158680915833,
+                "ptm": 0.9013628959655762,
+                "iptm": 0.8931564688682556,
+                "protein_iptm": 0.8931564688682556,
+                "global_plddt": 93.748,
+                "peptide_plddt": 96.309,
+                "chains_present": {
+                  "0": 0.896980881690979,
+                  "1": 0.971474289894104,
+                  "2": 0.967336893081665
+                },
+                "pae_pep_mhc": 5.3906,
+                "pae_mhc_pep": 4.8145,
+                "pae_pep_mean": 1.3066
+              },
+              {
+                "sample_id": "seed207_sample0",
+                "file": "seed207_sample0.cif",
+                "seed": 207,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9284651875495911,
+                "ptm": 0.8982580304145813,
+                "iptm": 0.8937148451805115,
+                "protein_iptm": 0.8937148451805115,
+                "global_plddt": 93.715,
+                "peptide_plddt": 96.392,
+                "chains_present": {
+                  "0": 0.8961244821548462,
+                  "1": 0.9688239693641663,
+                  "2": 0.9638224840164185
+                },
+                "pae_pep_mhc": 5.7717,
+                "pae_mhc_pep": 4.9834,
+                "pae_pep_mean": 1.4147
+              },
+              {
+                "sample_id": "seed207_sample1",
+                "file": "seed207_sample1.cif",
+                "seed": 207,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9275261163711548,
+                "ptm": 0.8976025581359863,
+                "iptm": 0.8874034881591797,
+                "protein_iptm": 0.8874034881591797,
+                "global_plddt": 93.756,
+                "peptide_plddt": 96.478,
+                "chains_present": {
+                  "0": 0.8940029740333557,
+                  "1": 0.9708232879638672,
+                  "2": 0.9676651954650879
+                },
+                "pae_pep_mhc": 5.4046,
+                "pae_mhc_pep": 4.8331,
+                "pae_pep_mean": 1.3127
+              },
+              {
+                "sample_id": "seed208_sample0",
+                "file": "seed208_sample0.cif",
+                "seed": 208,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9335560202598572,
+                "ptm": 0.9006969332695007,
+                "iptm": 0.8952597975730896,
+                "protein_iptm": 0.8952597975730896,
+                "global_plddt": 94.313,
+                "peptide_plddt": 96.188,
+                "chains_present": {
+                  "0": 0.8951911926269531,
+                  "1": 0.9715480804443359,
+                  "2": 0.9638649225234985
+                },
+                "pae_pep_mhc": 5.9493,
+                "pae_mhc_pep": 4.8738,
+                "pae_pep_mean": 1.4426
+              },
+              {
+                "sample_id": "seed208_sample1",
+                "file": "seed208_sample1.cif",
+                "seed": 208,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9327406287193298,
+                "ptm": 0.892595112323761,
+                "iptm": 0.8891652226448059,
+                "protein_iptm": 0.8891652226448059,
+                "global_plddt": 94.363,
+                "peptide_plddt": 96.696,
+                "chains_present": {
+                  "0": 0.8888258934020996,
+                  "1": 0.9695289134979248,
+                  "2": 0.9655032157897949
+                },
+                "pae_pep_mhc": 5.6505,
+                "pae_mhc_pep": 5.058,
+                "pae_pep_mean": 1.3595
+              },
+              {
+                "sample_id": "seed209_sample0",
+                "file": "seed209_sample0.cif",
+                "seed": 209,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9301815032958984,
+                "ptm": 0.8946526050567627,
+                "iptm": 0.890946090221405,
+                "protein_iptm": 0.890946090221405,
+                "global_plddt": 93.999,
+                "peptide_plddt": 96.504,
+                "chains_present": {
+                  "0": 0.8906505107879639,
+                  "1": 0.9701294302940369,
+                  "2": 0.9654939770698547
+                },
+                "pae_pep_mhc": 5.7381,
+                "pae_mhc_pep": 4.9685,
+                "pae_pep_mean": 1.3853
+              },
+              {
+                "sample_id": "seed209_sample1",
+                "file": "seed209_sample1.cif",
+                "seed": 209,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9274163246154785,
+                "ptm": 0.8960949182510376,
+                "iptm": 0.8885012865066528,
+                "protein_iptm": 0.8885012865066528,
+                "global_plddt": 93.715,
+                "peptide_plddt": 96.474,
+                "chains_present": {
+                  "0": 0.8918886184692383,
+                  "1": 0.9708604216575623,
+                  "2": 0.9692710638046265
+                },
+                "pae_pep_mhc": 5.2586,
+                "pae_mhc_pep": 4.7883,
+                "pae_pep_mean": 1.268
+              },
+              {
+                "sample_id": "seed210_sample0",
+                "file": "seed210_sample0.cif",
+                "seed": 210,
+                "sample_idx": 0,
+                "boltz_rank": 0,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9325154423713684,
+                "ptm": 0.8954222202301025,
+                "iptm": 0.8897928595542908,
+                "protein_iptm": 0.8897928595542908,
+                "global_plddt": 94.32,
+                "peptide_plddt": 96.689,
+                "chains_present": {
+                  "0": 0.8899659514427185,
+                  "1": 0.9698404669761658,
+                  "2": 0.9658761024475098
+                },
+                "pae_pep_mhc": 5.5026,
+                "pae_mhc_pep": 4.9623,
+                "pae_pep_mean": 1.3348
+              },
+              {
+                "sample_id": "seed210_sample1",
+                "file": "seed210_sample1.cif",
+                "seed": 210,
+                "sample_idx": 1,
+                "boltz_rank": 1,
+                "method": "md",
+                "step_scale": 1.2,
+                "num_subsampled_msa": 512,
+                "ranking_score": 0.9275275468826294,
+                "ptm": 0.8912285566329956,
+                "iptm": 0.8814276456832886,
+                "protein_iptm": 0.8814276456832886,
+                "global_plddt": 93.905,
+                "peptide_plddt": 96.616,
+                "chains_present": {
+                  "0": 0.883567214012146,
+                  "1": 0.9700641632080078,
+                  "2": 0.9685814380645752
+                },
+                "pae_pep_mhc": 5.2579,
+                "pae_mhc_pep": 4.8624,
+                "pae_pep_mean": 1.267
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "protenix_full_w0": {
+    "tool": "protenix",
+    "model_name": "protenix_base_default_v1.0.0",
+    "training_cutoff": "2021-09-30",
+    "includes_b2m": true,
+    "uses_msa": true,
+    "full_seeds": [
+      101,
+      102,
+      103,
+      104,
+      105
+    ],
+    "subsampled_seeds": [],
+    "n_sample_per_seed": 2,
+    "gpu": "NVIDIA L40S, 46068 MiB",
+    "gpu_tier": "L40S",
+    "gpu_rate_usd_per_sec": 0.000542,
+    "weights_precached": true,
+    "inference_sec": 258.48,
+    "elapsed_sec": 258.51,
+    "estimated_cost_usd": 0.1401,
+    "targets": {
+      "YLS_WT": {
+        "peptide": "YLSGLNNLV",
+        "n_samples": 10,
+        "samples": [
+          {
+            "sample_id": "seed101_sample0",
+            "file": "seed101_sample0.cif",
+            "seed": 101,
+            "sample_idx": 0,
+            "msa_mode": "full",
+            "ranking_score": 0.9717557430267334,
+            "ptm": 0.9702306389808655,
+            "iptm": 0.9721369743347168,
+            "global_plddt": 98.312,
+            "peptide_plddt": 97.487,
+            "chain_ptm": [
+              0.9567542672157288,
+              0.9578960537910461,
+              0.18241733312606812
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9745914936065674,
+                0.9820014238357544
+              ],
+              [
+                0.9745914936065674,
+                0.0,
+                0.9111668467521667
+              ],
+              [
+                0.9820014238357544,
+                0.9111668467521667,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9466
+          },
+          {
+            "sample_id": "seed101_sample1",
+            "file": "seed101_sample1.cif",
+            "seed": 101,
+            "sample_idx": 1,
+            "msa_mode": "full",
+            "ranking_score": 0.9717462658882141,
+            "ptm": 0.9701759219169617,
+            "iptm": 0.9721388220787048,
+            "global_plddt": 98.313,
+            "peptide_plddt": 97.489,
+            "chain_ptm": [
+              0.9567347168922424,
+              0.957942008972168,
+              0.18255743384361267
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9745910167694092,
+                0.9820191860198975
+              ],
+              [
+                0.9745910167694092,
+                0.0,
+                0.911173403263092
+              ],
+              [
+                0.9820191860198975,
+                0.911173403263092,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9466
+          },
+          {
+            "sample_id": "seed102_sample0",
+            "file": "seed102_sample0.cif",
+            "seed": 102,
+            "sample_idx": 0,
+            "msa_mode": "full",
+            "ranking_score": 0.9738537073135376,
+            "ptm": 0.9722554683685303,
+            "iptm": 0.974253237247467,
+            "global_plddt": 98.46,
+            "peptide_plddt": 97.817,
+            "chain_ptm": [
+              0.9593084454536438,
+              0.9612447023391724,
+              0.18617023527622223
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9770885705947876,
+                0.9837905168533325
+              ],
+              [
+                0.9770885705947876,
+                0.0,
+                0.9195687770843506
+              ],
+              [
+                0.9837905168533325,
+                0.9195687770843506,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9517
+          },
+          {
+            "sample_id": "seed102_sample1",
+            "file": "seed102_sample1.cif",
+            "seed": 102,
+            "sample_idx": 1,
+            "msa_mode": "full",
+            "ranking_score": 0.9737074375152588,
+            "ptm": 0.972048282623291,
+            "iptm": 0.9741222262382507,
+            "global_plddt": 98.456,
+            "peptide_plddt": 97.811,
+            "chain_ptm": [
+              0.9591928720474243,
+              0.9611908197402954,
+              0.1861872673034668
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9770047068595886,
+                0.9838019609451294
+              ],
+              [
+                0.9770047068595886,
+                0.0,
+                0.9193418025970459
+              ],
+              [
+                0.9838019609451294,
+                0.9193418025970459,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9516
+          },
+          {
+            "sample_id": "seed103_sample0",
+            "file": "seed103_sample0.cif",
+            "seed": 103,
+            "sample_idx": 0,
+            "msa_mode": "full",
+            "ranking_score": 0.9717006087303162,
+            "ptm": 0.9697093367576599,
+            "iptm": 0.9721983671188354,
+            "global_plddt": 98.28,
+            "peptide_plddt": 97.421,
+            "chain_ptm": [
+              0.9559749960899353,
+              0.9582964777946472,
+              0.17887111008167267
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9746972918510437,
+                0.981561541557312
+              ],
+              [
+                0.9746972918510437,
+                0.0,
+                0.9065174460411072
+              ],
+              [
+                0.981561541557312,
+                0.9065174460411072,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.944
+          },
+          {
+            "sample_id": "seed103_sample1",
+            "file": "seed103_sample1.cif",
+            "seed": 103,
+            "sample_idx": 1,
+            "msa_mode": "full",
+            "ranking_score": 0.9716152548789978,
+            "ptm": 0.9694457650184631,
+            "iptm": 0.9721576571464539,
+            "global_plddt": 98.274,
+            "peptide_plddt": 97.444,
+            "chain_ptm": [
+              0.9557176828384399,
+              0.9582603573799133,
+              0.17896559834480286
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9746449589729309,
+                0.9816381931304932
+              ],
+              [
+                0.9746449589729309,
+                0.0,
+                0.9069734215736389
+              ],
+              [
+                0.9816381931304932,
+                0.9069734215736389,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9443
+          },
+          {
+            "sample_id": "seed104_sample0",
+            "file": "seed104_sample0.cif",
+            "seed": 104,
+            "sample_idx": 0,
+            "msa_mode": "full",
+            "ranking_score": 0.9738270044326782,
+            "ptm": 0.9723378419876099,
+            "iptm": 0.9741992950439453,
+            "global_plddt": 98.45,
+            "peptide_plddt": 97.768,
+            "chain_ptm": [
+              0.9593502879142761,
+              0.9611924886703491,
+              0.18594594299793243
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9771069884300232,
+                0.9835830330848694
+              ],
+              [
+                0.9771069884300232,
+                0.0,
+                0.9185660481452942
+              ],
+              [
+                0.9835830330848694,
+                0.9185660481452942,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9511
+          },
+          {
+            "sample_id": "seed104_sample1",
+            "file": "seed104_sample1.cif",
+            "seed": 104,
+            "sample_idx": 1,
+            "msa_mode": "full",
+            "ranking_score": 0.9737982153892517,
+            "ptm": 0.972303032875061,
+            "iptm": 0.9741719365119934,
+            "global_plddt": 98.453,
+            "peptide_plddt": 97.793,
+            "chain_ptm": [
+              0.9593737721443176,
+              0.9611742496490479,
+              0.18608154356479645
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9770904183387756,
+                0.9836289286613464
+              ],
+              [
+                0.9770904183387756,
+                0.0,
+                0.919002115726471
+              ],
+              [
+                0.9836289286613464,
+                0.919002115726471,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9513
+          },
+          {
+            "sample_id": "seed105_sample0",
+            "file": "seed105_sample0.cif",
+            "seed": 105,
+            "sample_idx": 0,
+            "msa_mode": "full",
+            "ranking_score": 0.9718996286392212,
+            "ptm": 0.9699079394340515,
+            "iptm": 0.97239750623703,
+            "global_plddt": 98.328,
+            "peptide_plddt": 97.848,
+            "chain_ptm": [
+              0.9569969773292542,
+              0.9580327272415161,
+              0.18417616188526154
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9747100472450256,
+                0.9835121631622314
+              ],
+              [
+                0.9747100472450256,
+                0.0,
+                0.9134014844894409
+              ],
+              [
+                0.9835121631622314,
+                0.9134014844894409,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9485
+          },
+          {
+            "sample_id": "seed105_sample1",
+            "file": "seed105_sample1.cif",
+            "seed": 105,
+            "sample_idx": 1,
+            "msa_mode": "full",
+            "ranking_score": 0.9718156456947327,
+            "ptm": 0.9698358774185181,
+            "iptm": 0.9723106026649475,
+            "global_plddt": 98.327,
+            "peptide_plddt": 97.856,
+            "chain_ptm": [
+              0.9569291472434998,
+              0.9579752087593079,
+              0.18417568504810333
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9746161699295044,
+                0.9834995269775391
+              ],
+              [
+                0.9746161699295044,
+                0.0,
+                0.9136314392089844
+              ],
+              [
+                0.9834995269775391,
+                0.9136314392089844,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9486
+          }
+        ]
+      }
+    }
+  },
+  "protenix_sub_w0": {
+    "tool": "protenix",
+    "model_name": "protenix_base_default_v1.0.0",
+    "training_cutoff": "2021-09-30",
+    "includes_b2m": true,
+    "uses_msa": true,
+    "full_seeds": [],
+    "subsampled_seeds": [
+      106,
+      107,
+      108,
+      109,
+      110
+    ],
+    "n_sample_per_seed": 2,
+    "gpu": "NVIDIA L40S, 46068 MiB",
+    "gpu_tier": "L40S",
+    "gpu_rate_usd_per_sec": 0.000542,
+    "weights_precached": true,
+    "inference_sec": 485.03,
+    "elapsed_sec": 485.16,
+    "estimated_cost_usd": 0.263,
+    "targets": {
+      "YLS_WT": {
+        "peptide": "YLSGLNNLV",
+        "n_samples": 10,
+        "samples": [
+          {
+            "sample_id": "seed106_sample0",
+            "file": "seed106_sample0.cif",
+            "seed": 106,
+            "sample_idx": 0,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9742029905319214,
+            "ptm": 0.9725388288497925,
+            "iptm": 0.9746189713478088,
+            "global_plddt": 98.466,
+            "peptide_plddt": 97.837,
+            "chain_ptm": [
+              0.959908664226532,
+              0.9616178274154663,
+              0.1864016354084015
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9772656559944153,
+                0.9840437769889832
+              ],
+              [
+                0.9772656559944153,
+                0.0,
+                0.9202198386192322
+              ],
+              [
+                0.9840437769889832,
+                0.9202198386192322,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9521
+          },
+          {
+            "sample_id": "seed106_sample1",
+            "file": "seed106_sample1.cif",
+            "seed": 106,
+            "sample_idx": 1,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9741195440292358,
+            "ptm": 0.972459614276886,
+            "iptm": 0.9745345115661621,
+            "global_plddt": 98.465,
+            "peptide_plddt": 97.843,
+            "chain_ptm": [
+              0.9598376750946045,
+              0.9615865349769592,
+              0.18636779487133026
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9771614670753479,
+                0.9840437769889832
+              ],
+              [
+                0.9771614670753479,
+                0.0,
+                0.9203364849090576
+              ],
+              [
+                0.9840437769889832,
+                0.9203364849090576,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9522
+          },
+          {
+            "sample_id": "seed107_sample0",
+            "file": "seed107_sample0.cif",
+            "seed": 107,
+            "sample_idx": 0,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9739367365837097,
+            "ptm": 0.9722831845283508,
+            "iptm": 0.974350094795227,
+            "global_plddt": 98.463,
+            "peptide_plddt": 97.763,
+            "chain_ptm": [
+              0.9595319032669067,
+              0.9616338610649109,
+              0.18501277267932892
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9773136377334595,
+                0.9835917353630066
+              ],
+              [
+                0.9773136377334595,
+                0.0,
+                0.9186630249023438
+              ],
+              [
+                0.9835917353630066,
+                0.9186630249023438,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9511
+          },
+          {
+            "sample_id": "seed107_sample1",
+            "file": "seed107_sample1.cif",
+            "seed": 107,
+            "sample_idx": 1,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9738858938217163,
+            "ptm": 0.9722382426261902,
+            "iptm": 0.974297821521759,
+            "global_plddt": 98.462,
+            "peptide_plddt": 97.74,
+            "chain_ptm": [
+              0.9595516920089722,
+              0.9616388082504272,
+              0.18525834381580353
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9773178696632385,
+                0.9836102724075317
+              ],
+              [
+                0.9773178696632385,
+                0.0,
+                0.9181312918663025
+              ],
+              [
+                0.9836102724075317,
+                0.9181312918663025,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9509
+          },
+          {
+            "sample_id": "seed108_sample0",
+            "file": "seed108_sample0.cif",
+            "seed": 108,
+            "sample_idx": 0,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9720117449760437,
+            "ptm": 0.970002293586731,
+            "iptm": 0.9725140929222107,
+            "global_plddt": 98.332,
+            "peptide_plddt": 97.782,
+            "chain_ptm": [
+              0.9563039541244507,
+              0.9590989947319031,
+              0.1830323338508606
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9748916029930115,
+                0.9827921390533447
+              ],
+              [
+                0.9748916029930115,
+                0.0,
+                0.9127364754676819
+              ],
+              [
+                0.9827921390533447,
+                0.9127364754676819,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9478
+          },
+          {
+            "sample_id": "seed108_sample1",
+            "file": "seed108_sample1.cif",
+            "seed": 108,
+            "sample_idx": 1,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9719552993774414,
+            "ptm": 0.9700099229812622,
+            "iptm": 0.9724416136741638,
+            "global_plddt": 98.333,
+            "peptide_plddt": 97.788,
+            "chain_ptm": [
+              0.9563279151916504,
+              0.9591166377067566,
+              0.18296034634113312
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9748233556747437,
+                0.9827684760093689
+              ],
+              [
+                0.9748233556747437,
+                0.0,
+                0.9128022789955139
+              ],
+              [
+                0.9827684760093689,
+                0.9128022789955139,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9478
+          },
+          {
+            "sample_id": "seed109_sample0",
+            "file": "seed109_sample0.cif",
+            "seed": 109,
+            "sample_idx": 0,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9738602638244629,
+            "ptm": 0.972194492816925,
+            "iptm": 0.9742766618728638,
+            "global_plddt": 98.45,
+            "peptide_plddt": 97.647,
+            "chain_ptm": [
+              0.9595430493354797,
+              0.9612864255905151,
+              0.18410281836986542
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9770187735557556,
+                0.9832189083099365
+              ],
+              [
+                0.9770187735557556,
+                0.0,
+                0.9167155027389526
+              ],
+              [
+                0.9832189083099365,
+                0.9167155027389526,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.95
+          },
+          {
+            "sample_id": "seed109_sample1",
+            "file": "seed109_sample1.cif",
+            "seed": 109,
+            "sample_idx": 1,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9737714529037476,
+            "ptm": 0.9721288084983826,
+            "iptm": 0.9741820693016052,
+            "global_plddt": 98.449,
+            "peptide_plddt": 97.637,
+            "chain_ptm": [
+              0.9595112800598145,
+              0.9612537622451782,
+              0.18411396443843842
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9769350290298462,
+                0.9832045435905457
+              ],
+              [
+                0.9769350290298462,
+                0.0,
+                0.916485071182251
+              ],
+              [
+                0.9832045435905457,
+                0.916485071182251,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9498
+          },
+          {
+            "sample_id": "seed110_sample0",
+            "file": "seed110_sample0.cif",
+            "seed": 110,
+            "sample_idx": 0,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9713093042373657,
+            "ptm": 0.9697824120521545,
+            "iptm": 0.9716910123825073,
+            "global_plddt": 98.259,
+            "peptide_plddt": 97.491,
+            "chain_ptm": [
+              0.9554020762443542,
+              0.9583708047866821,
+              0.17990289628505707
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9742382168769836,
+                0.9819161891937256
+              ],
+              [
+                0.9742382168769836,
+                0.0,
+                0.9098679423332214
+              ],
+              [
+                0.9819161891937256,
+                0.9098679423332214,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9459
+          },
+          {
+            "sample_id": "seed110_sample1",
+            "file": "seed110_sample1.cif",
+            "seed": 110,
+            "sample_idx": 1,
+            "msa_mode": "subsampled_512",
+            "ranking_score": 0.9712889790534973,
+            "ptm": 0.9697149991989136,
+            "iptm": 0.9716824293136597,
+            "global_plddt": 98.259,
+            "peptide_plddt": 97.501,
+            "chain_ptm": [
+              0.9552975296974182,
+              0.9583597183227539,
+              0.17979644238948822
+            ],
+            "chain_pair_iptm": [
+              [
+                0.0,
+                0.9742311239242554,
+                0.9819068908691406
+              ],
+              [
+                0.9742311239242554,
+                0.0,
+                0.9099845886230469
+              ],
+              [
+                0.9819068908691406,
+                0.9099845886230469,
+                0.0
+              ]
+            ],
+            "pep_mhc_iptm": 0.9459
+          }
+        ]
+      }
+    }
+  }
+}

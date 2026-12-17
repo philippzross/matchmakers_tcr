@@ -1,0 +1,15 @@
+{
+  "YLS_hla_hbonds_out_of_60": {
+    "GLN155": 38,
+    "HIS114": 15,
+    "ARG97": 4
+  },
+  "YLS_WT_hla_hbonds_out_of_60": {
+    "ARG97": 3
+  },
+  "YLS_intra_hbonds_out_of_60": {},
+  "YLS_WT_intra_hbonds_out_of_60": {
+    "P6-ASN:O": 6,
+    "P5-LEU:O": 1
+  }
+}

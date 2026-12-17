@@ -1,0 +1,67 @@
+# UCSF ChimeraX specificity view: YLS (YLSGLNYLV, P7-Tyr) vs YLS_WT (YLSGLNNLV, P7-Asn)
+# Pre-aligned on HLA-A*02:01 alpha1-alpha2 groove (residues 1-180).
+set bgColor white
+# Model #1: YLS S0 (B2-Xray, n=22, P7-Tyr)
+open aligned_structures/YLS_S0_boltz2_xray_seed101_sample0.cif
+hide #1 atoms
+show #1/A,B cartoons
+color #1/A #d1d5db cartoons
+color #1/B #9ca3af cartoons
+transparency #1/A,B 35 cartoons
+show #1/A:97,116,147,152,155 atoms
+style #1/A:97,116,147,152,155 stick
+color #1/A:97,116,147,152,155 #94a3b8
+show #1/C cartoons
+show #1/C atoms
+style #1/C stick
+color #1/C #DC2626
+# Model #2: YLS S1 (Protenix, n=14, P7-Tyr)
+open aligned_structures/YLS_S1_protenix_seed102_sample0.cif
+hide #2 cartoons
+hide #2 atoms
+show #2/C cartoons
+show #2/C atoms
+style #2/C stick
+color #2/C #06B6D4
+# Model #3: YLS S2 (Protenix, n=4, P7-Tyr)
+open aligned_structures/YLS_S2_protenix_seed109_sample1.cif
+hide #3 cartoons
+hide #3 atoms
+show #3/C cartoons
+show #3/C atoms
+style #3/C stick
+color #3/C #D97706
+# Model #4: YLS MD0 (B2-MD, n=10, P7-Tyr)
+open aligned_structures/YLS_MD0_boltz2_md_seed210_sample1.cif
+hide #4 cartoons
+hide #4 atoms
+show #4/C cartoons
+show #4/C atoms
+style #4/C stick
+color #4/C #7C3AED
+# Model #5: YLS_WT S0 (B2-Xray, n=20, P7-Asn)
+open aligned_structures/YLS_WT_S0_boltz2_xray_seed102_sample0.cif
+hide #5 cartoons
+hide #5 atoms
+show #5/C cartoons
+show #5/C atoms
+style #5/C stick
+color #5/C #1E293B
+# Model #6: YLS_WT S1 (Protenix, n=16, P7-Asn)
+open aligned_structures/YLS_WT_S1_protenix_seed104_sample0.cif
+hide #6 cartoons
+hide #6 atoms
+show #6/C cartoons
+show #6/C atoms
+style #6/C stick
+color #6/C #16A34A
+# Model #7: YLS_WT MD1 (B2-MD, n=5, P7-Asn)
+open aligned_structures/YLS_WT_MD1_boltz2_md_seed206_sample1.cif
+hide #7 cartoons
+hide #7 atoms
+show #7/C cartoons
+show #7/C atoms
+style #7/C stick
+color #7/C #64748B
+view #1/C pad 0.25
+lighting soft

@@ -1458,12 +1458,20 @@ def run_analysis(run_name: str, target_ids: list[str]) -> None:
             tid = tinfo["id"]
             pep = tinfo["peptide"]
             b = target_bundles[tid]
-            top_pool_cls = b["pool_g_ca075"]["clusters"][:6]
-
-            for col_i, (xy, title_s) in enumerate(
+            for col_i, (xy, title_s, cls_list, cl_prefix) in enumerate(
                 [
-                    (b["mds_ca_xy"], f"{tid} ({pep}): Pooled Backbone Landscape (Cα MDS)"),
-                    (b["mds_h_xy"], f"{tid} ({pep}): Pooled Heavy-Atom Landscape"),
+                    (
+                        b["mds_ca_xy"],
+                        f"{tid} ({pep}): Pooled Backbone Landscape (Cα MDS)",
+                        b["pool_g_ca075"]["clusters"][:6],
+                        "C",
+                    ),
+                    (
+                        b["mds_h_xy"],
+                        f"{tid} ({pep}): Pooled Heavy-Atom Landscape (1.0 Å Medoids)",
+                        b["pool_g_h100"]["clusters"][:6],
+                        "H",
+                    ),
                 ]
             ):
                 ax = axes[row_i, col_i]
@@ -1480,7 +1488,7 @@ def run_analysis(run_name: str, target_ids: list[str]) -> None:
                         linewidths=0.5,
                         label=TOOL_LABELS[tool],
                     )
-                for cl in top_pool_cls:
+                for cl in cls_list:
                     if cl["size"] < 2:
                         continue
                     mi = cl["medoid_idx"]
@@ -1495,7 +1503,7 @@ def run_analysis(run_name: str, target_ids: list[str]) -> None:
                         zorder=8,
                     )
                     ax.annotate(
-                        f"C{cl['cluster_id']} ({cl['size']})",
+                        f"{cl_prefix}{cl['cluster_id']} ({cl['size']})",
                         (xy[mi, 0], xy[mi, 1]),
                         xytext=(6, 6),
                         textcoords="offset points",
@@ -1507,7 +1515,12 @@ def run_analysis(run_name: str, target_ids: list[str]) -> None:
                             "ec": "#374151",
                             "alpha": 0.85,
                         },
+                        zorder=9,
                     )
+                x0, x1 = ax.get_xlim()
+                y0, y1 = ax.get_ylim()
+                ax.set_xlim(x0 - 0.04 * (x1 - x0), x1 + 0.14 * (x1 - x0))
+                ax.set_ylim(y0 - 0.04 * (y1 - y0), y1 + 0.10 * (y1 - y0))
                 ax.set_xlabel("MDS Coordinate 1 (Å)")
                 ax.set_ylabel("MDS Coordinate 2 (Å)")
                 ax.set_title(title_s)

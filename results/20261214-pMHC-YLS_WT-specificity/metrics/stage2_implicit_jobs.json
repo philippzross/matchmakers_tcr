@@ -1,0 +1,542 @@
+[
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed101_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed101_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed101_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed101_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed101_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed101_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed102_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed102_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed102_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed102_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed102_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed102_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed103_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed103_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed103_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed103_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed103_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed103_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed104_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed104_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed104_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed104_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed104_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed104_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed105_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed105_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed105_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed105_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed105_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed105_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed106_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed106_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed106_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed106_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed106_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed106_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed107_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed107_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed107_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed107_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed107_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed107_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed108_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed108_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed108_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed108_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed108_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed108_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed109_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed109_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed109_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed109_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed109_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed109_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed110_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed110_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed110_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_xray",
+    "target_id": "YLS_WT",
+    "sample_id": "seed110_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_xray/YLS_WT/seed110_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_xray/YLS_WT/seed110_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed201_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed201_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed201_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed201_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed201_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed201_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed202_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed202_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed202_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed202_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed202_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed202_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed203_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed203_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed203_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed203_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed203_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed203_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed204_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed204_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed204_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed204_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed204_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed204_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed205_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed205_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed205_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed205_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed205_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed205_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed206_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed206_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed206_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed206_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed206_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed206_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed207_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed207_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed207_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed207_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed207_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed207_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed208_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed208_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed208_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed208_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed208_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed208_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed209_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed209_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed209_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed209_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed209_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed209_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed210_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed210_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed210_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "boltz2_md",
+    "target_id": "YLS_WT",
+    "sample_id": "seed210_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/boltz2_md/YLS_WT/seed210_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/boltz2_md/YLS_WT/seed210_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed101_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed101_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed101_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed101_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed101_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed101_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed102_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed102_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed102_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed102_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed102_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed102_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed103_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed103_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed103_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed103_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed103_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed103_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed104_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed104_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed104_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed104_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed104_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed104_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed105_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed105_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed105_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed105_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed105_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed105_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed106_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed106_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed106_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed106_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed106_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed106_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed107_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed107_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed107_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed107_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed107_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed107_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed108_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed108_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed108_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed108_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed108_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed108_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed109_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed109_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed109_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed109_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed109_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed109_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed110_sample0",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed110_sample0.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed110_sample0.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  },
+  {
+    "tool": "protenix",
+    "target_id": "YLS_WT",
+    "sample_id": "seed110_sample1",
+    "raw_cif": "/runs/20261214-pMHC-YLS_WT-specificity/raw/protenix/YLS_WT/seed110_sample1.cif",
+    "min_cif": "/runs/20261214-pMHC-YLS_WT-specificity/minimized_dry/protenix/YLS_WT/seed110_sample1.cif",
+    "rebuild_ca_peptide": false,
+    "is_groove_only": false
+  }
+]

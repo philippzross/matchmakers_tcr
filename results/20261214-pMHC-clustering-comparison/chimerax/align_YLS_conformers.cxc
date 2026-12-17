@@ -1,0 +1,51 @@
+# UCSF ChimeraX Session Script: YLS (YLSGLNYLV) Filtered P4-P8 Heavy-Atom Conformers
+# All 3 models are pre-aligned onto the HLA-A*02:01 alpha1-alpha2 groove (residues 1-180).
+# Toggle individual conformers on/off using the checkboxes in ChimeraX's Models panel.
+set bgColor white
+lighting soft
+graphics silhouettes true
+
+# #1: Canonical P7-Tyr rotamer #1 (34/80 = 42.5%, 23 seeds)
+open aligned_structures/YLS_M0_43pct_B2Xray.cif
+rename #1 "YLS_M0_43pct_B2Xray"
+hide #1 atoms
+show #1/A,B cartoons
+color #1/A #d1d5db cartoons
+color #1/B #9ca3af cartoons
+transparency #1/A,B 35 cartoons
+show #1/C cartoons
+show #1/C atoms
+style #1/C stick
+size #1/C stickRadius 0.18
+color #1/C #0072B2
+color #1/C byhetero
+
+# #2: Downward-flipped P7-Tyr rotamer #2 (23/80 = 28.8%, 15 seeds; 3.43 A P7 shift)
+open aligned_structures/YLS_M1_29pct_Protenix.cif
+rename #2 "YLS_M1_29pct_Protenix"
+hide #2 cartoons
+hide #2 atoms
+show #2/C cartoons
+show #2/C atoms
+style #2/C stick
+size #2/C stickRadius 0.18
+color #2/C #D55E00
+color #2/C byhetero
+
+# #3: Alternate P7-Tyr / P5-Leu rotamer #3 (19/80 = 23.8%, 14 seeds; 1.64 A P7 shift)
+open aligned_structures/YLS_M2_24pct_ESMFold2.cif
+rename #3 "YLS_M2_24pct_ESMFold2"
+hide #3 cartoons
+hide #3 atoms
+show #3/C cartoons
+show #3/C atoms
+style #3/C stick
+size #3/C stickRadius 0.18
+color #3/C #16A34A
+color #3/C byhetero
+
+# Highlight P7-Tyr (main bimodal/trimodal switch) slightly thicker
+size #1-3/C:7 stickRadius 0.24
+view #1/C pad 0.25
+# Optional helper: uncomment to label peptide P4-P8 residues:
+# label #1/C:4-8 residues height 0.7 bgColor white

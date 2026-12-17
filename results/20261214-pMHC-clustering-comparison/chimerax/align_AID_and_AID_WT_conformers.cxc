@@ -1,0 +1,106 @@
+# UCSF ChimeraX Session Script: AID (AIDAALTFV, P8-Phe) + AID_WT (AIDAALTSV, P8-Ser)
+# All 7 models (5 AID conformers + 2 AID_WT wild-type decoys) are pre-aligned onto
+# the exact same HLA-A*02:01 alpha1-alpha2 groove (residues 1-180).
+# Toggle individual conformers on/off using checkboxes in ChimeraX's Models panel.
+set bgColor white
+lighting soft
+graphics silhouettes true
+
+# #1: AID M0 (26/80 = 32.5%, 20 seeds): WT-like backbone (WT=0.13 A), P8-Phe ring tilt A
+open aligned_structures/AID_M0_33pct_ESMFold2_PheA.cif
+rename #1 "AID_M0_33pct_ESMFold2_PheA"
+hide #1 atoms
+show #1/A,B cartoons
+color #1/A #d1d5db cartoons
+color #1/B #9ca3af cartoons
+transparency #1/A,B 35 cartoons
+# Show HLA-A*02:01 Asp77 side chain (2.66 A H-bond partner of WT P8-Ser, broken by mutant P8-Phe)
+show #1/A:77 atoms
+style #1/A:77 stick
+color #1/A:77 #9ca3af
+color #1/A:77 byhetero
+show #1/C cartoons
+show #1/C atoms
+style #1/C stick
+size #1/C stickRadius 0.17
+color #1/C #0072B2
+color #1/C byhetero
+
+# #2: AID M1 (16/80 = 20.0%, 13 seeds): WT-like backbone (WT=0.25 A), P8-Phe ring tilt B (1.48 A P8 shift)
+open aligned_structures/AID_M1_20pct_B2Xray_PheB.cif
+rename #2 "AID_M1_20pct_B2Xray_PheB"
+hide #2 cartoons
+hide #2 atoms
+show #2/C cartoons
+show #2/C atoms
+style #2/C stick
+size #2/C stickRadius 0.17
+color #2/C #D55E00
+color #2/C byhetero
+
+# #3: AID M2 (14/80 = 17.5%, 8 seeds): 100% MUTANT-EXCLUSIVE P6-Leu-UP / P7-Thr-DOWN (WT=1.59 A)
+open aligned_structures/AID_M2_18pct_Protenix_MutExcl_P6up.cif
+rename #3 "AID_M2_18pct_Protenix_MutExcl_P6up"
+hide #3 cartoons
+hide #3 atoms
+show #3/C cartoons
+show #3/C atoms
+style #3/C stick
+size #3/C stickRadius 0.2
+color #3/C #16A34A
+color #3/C byhetero
+
+# #4: AID M3 (11/80 = 13.8%, 9 seeds): Intermediate P5-Ala / P6-Leu arch (WT=0.36 A)
+open aligned_structures/AID_M3_14pct_Protenix_Interm.cif
+rename #4 "AID_M3_14pct_Protenix_Interm"
+hide #4 cartoons
+hide #4 atoms
+show #4/C cartoons
+show #4/C atoms
+style #4/C stick
+size #4/C stickRadius 0.16
+color #4/C #A21CAF
+color #4/C byhetero
+
+# #5: AID M4 (6/80 = 7.5% at d=1.15 A, 6 seeds): Boltz-2 MD mutant-enriched P6-Leu rotamer (WT=0.78 A)
+open aligned_structures/AID_M4_8pct_B2MD_AltP6.cif
+rename #5 "AID_M4_8pct_B2MD_AltP6"
+hide #5 cartoons
+hide #5 atoms
+show #5/C cartoons
+show #5/C atoms
+style #5/C stick
+size #5/C stickRadius 0.16
+color #5/C #CA8A04
+color #5/C byhetero
+
+# #6: AID_WT M0 (50/80 = 62.5%, 28 seeds): Rigid WT self-peptide decoy (P8-Ser H-bonded to HLA Asp77)
+open aligned_structures/AID_WT_M0_63pct_ESMFold2_Ser.cif
+rename #6 "AID_WT_M0_63pct_ESMFold2_Ser"
+hide #6 cartoons
+hide #6 atoms
+show #6/C cartoons
+show #6/C atoms
+style #6/C stick
+size #6/C stickRadius 0.2
+color #6/C #1E293B
+color #6/C byhetero
+
+# #7: AID_WT M1 (26/80 = 32.5%, 18 seeds): Secondary WT self-peptide decoy
+open aligned_structures/AID_WT_M1_33pct_B2Xray_Ser.cif
+rename #7 "AID_WT_M1_33pct_B2Xray_Ser"
+hide #7 cartoons
+hide #7 atoms
+show #7/C cartoons
+show #7/C atoms
+style #7/C stick
+size #7/C stickRadius 0.15
+color #7/C #64748B
+color #7/C byhetero
+
+# Emphasize mutated P8 (Phe vs Ser) and P6-Leu (mutant-exclusive flip in #3 AID_M2)
+size #1-7/C:8 stickRadius 0.25
+view #1/C pad 0.25
+# Optional helper: uncomment to label peptide P4-P8 and HLA Asp77:
+# label #1/C:4-8 residues height 0.7 bgColor white
+# label #1/A:77 residues height 0.7 bgColor white

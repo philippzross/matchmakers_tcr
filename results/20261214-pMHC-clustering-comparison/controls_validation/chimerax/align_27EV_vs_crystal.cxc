@@ -1,0 +1,85 @@
+# UCSF ChimeraX Session: 27EV (GLDNHTILL) Empirical Crystal vs. Filtered P4-P8 Hierarchical Medoids (d=0.85 A)
+# Pre-aligned onto the empirical crystal HLA-A*02:01 alpha1-alpha2 groove (residues 1-180).
+set bgColor white
+lighting soft
+graphics silhouettes true
+
+# #1: Empirical Crystal Structure (27EV)
+open aligned_structures/27EV_crystal.cif
+rename #1 "27EV_Empirical_Crystal"
+hide #1 atoms
+hide #1 cartoons
+show #1/A,B cartoons
+color #1/A #d1d5db cartoons
+color #1/B #9ca3af cartoons
+transparency #1/A,B 35 cartoons
+show #1/C cartoons
+show #1/C atoms
+style #1/C stick
+size #1/C stickRadius 0.22
+color #1/C #111827
+color #1/C byhetero
+
+# #2: 27EV_M0_18pct_Protenix_H48_1p35_BEST
+open aligned_structures/27EV_HierM0_protenix_seed106_sample1.cif
+rename #2 "27EV_M0_18pct_Protenix_H48_1p35_BEST"
+hide #2 cartoons
+hide #2 atoms
+show #2/C cartoons
+show #2/C atoms
+style #2/C stick
+size #2/C stickRadius 0.2
+color #2/C #0072B2
+color #2/C byhetero
+
+# #3: 27EV_M1_13pct_ESMFold2_H48_1p68
+open aligned_structures/27EV_HierM1_esmfold2_seed6_sample0.cif
+rename #3 "27EV_M1_13pct_ESMFold2_H48_1p68"
+hide #3 cartoons
+hide #3 atoms
+show #3/C cartoons
+show #3/C atoms
+style #3/C stick
+size #3/C stickRadius 0.16
+color #3/C #D55E00
+color #3/C byhetero
+
+# #4: 27EV_M2_11pct_B2Xray_H48_1p91
+open aligned_structures/27EV_HierM2_boltz2_xray_seed104_sample1.cif
+rename #4 "27EV_M2_11pct_B2Xray_H48_1p91"
+hide #4 cartoons
+hide #4 atoms
+show #4/C cartoons
+show #4/C atoms
+style #4/C stick
+size #4/C stickRadius 0.16
+color #4/C #16A34A
+color #4/C byhetero
+
+# #5: 27EV_M3_10pct_ESMFold2_H48_1p60
+open aligned_structures/27EV_HierM3_esmfold2_seed5_sample1.cif
+rename #5 "27EV_M3_10pct_ESMFold2_H48_1p60"
+hide #5 cartoons
+hide #5 atoms
+show #5/C cartoons
+show #5/C atoms
+style #5/C stick
+size #5/C stickRadius 0.16
+color #5/C #A21CAF
+color #5/C byhetero
+
+# #6: 27EV_M4_9pct_B2Xray_CA_0p45
+open aligned_structures/27EV_HierM4_boltz2_xray_seed107_sample0.cif
+rename #6 "27EV_M4_9pct_B2Xray_CA_0p45"
+hide #6 cartoons
+hide #6 atoms
+show #6/C cartoons
+show #6/C atoms
+style #6/C stick
+size #6/C stickRadius 0.16
+color #6/C #CA8A04
+color #6/C byhetero
+
+# Emphasize key distinguishing residue P4
+size #2-6/C:4 stickRadius 0.24
+view #1/C pad 0.25

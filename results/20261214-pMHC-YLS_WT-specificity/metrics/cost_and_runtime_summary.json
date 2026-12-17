@@ -1,0 +1,40 @@
+{
+  "run_name": "20261214-pMHC-YLS_WT-specificity",
+  "target_id": "YLS_WT",
+  "tools": [
+    "boltz2_xray",
+    "boltz2_md",
+    "protenix"
+  ],
+  "n_raw_models": 60,
+  "n_min_models": 60,
+  "stage1_by_tool": {
+    "boltz2_xray": {
+      "n_workers": 1,
+      "sum_gpu_sec": 449.06,
+      "max_worker_sec": 449.06,
+      "cost_usd": 0.2434
+    },
+    "boltz2_md": {
+      "n_workers": 1,
+      "sum_gpu_sec": 447.37,
+      "max_worker_sec": 447.37,
+      "cost_usd": 0.2425
+    },
+    "protenix": {
+      "n_workers": 2,
+      "sum_gpu_sec": 743.67,
+      "max_worker_sec": 485.16,
+      "cost_usd": 0.4031
+    }
+  },
+  "stage1_total_cost_usd": 0.889,
+  "stage1_parallel_wall_sec": 485.16,
+  "stage2_openmm": {
+    "n_workers": 2,
+    "sum_gpu_sec": 313.12,
+    "max_worker_sec": 167.79,
+    "cost_usd": 0.0696
+  },
+  "grand_total_cost_usd": 0.9586
+}
