@@ -1,0 +1,160 @@
+"""CLI to stage pMHC conformers and build the contrastive TCR dock atlas.
+
+Example:
+    python3 scripts/build_dock_atlas.py \\
+        --manifest configs/tcr_design_manifest.json \\
+        --targets YLS AID \\
+        --out-dir experiments/tcr_design \\
+        --top-k-per-conformer 15
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from matchmakers_tcr.pipelines.dock_atlas import (
+    build_dock_atlas,
+    format_scaffold_summary_table,
+    stage_target_conformers_from_modal,
+)
+from matchmakers_tcr.pipelines.schemas import default_manifest_path, load_design_manifest
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the argument parser for ``build_dock_atlas``."""
+    parser = argparse.ArgumentParser(
+        description="Build a canonical TCR-pMHC dock atlas for contrastive TCR design."
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=default_manifest_path(),
+        help="Path to tcr_design_manifest.json (default: configs/tcr_design_manifest.json).",
+    )
+    parser.add_argument(
+        "--targets",
+        nargs="+",
+        default=["YLS", "AID"],
+        help="Target epitope IDs to process (default: YLS AID).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path("experiments/tcr_design"),
+        help="Output/cache directory for staged targets, docked twins, and CSV.",
+    )
+    parser.add_argument(
+        "--top-k-per-conformer",
+        type=int,
+        default=15,
+        help="Number of top-scoring scaffolds retained per positive conformer (default: 15).",
+    )
+    parser.add_argument(
+        "--offline-pdb-dir",
+        type=Path,
+        default=None,
+        help="Optional local directory containing template .cif/.cif.gz/.pdb files.",
+    )
+    parser.add_argument(
+        "--offline-metadata",
+        type=Path,
+        default=None,
+        help="Optional local STCRDab summary TSV/CSV/JSON metadata table.",
+    )
+    parser.add_argument(
+        "--max-resolution",
+        type=float,
+        default=3.5,
+        help="Maximum X-ray/EM resolution in Angstroms (default: 3.5).",
+    )
+    parser.add_argument(
+        "--max-templates",
+        type=int,
+        default=120,
+        help="Maximum number of candidate template PDBs to evaluate (default: 120).",
+    )
+    parser.add_argument(
+        "--mhc-only-mode",
+        choices=("remove_peptide", "poly_ala_p4_p8"),
+        default="remove_peptide",
+        help="How to construct MHC-only contrastive baseline CIFs (default: remove_peptide).",
+    )
+    parser.add_argument(
+        "--skip-stage",
+        action="store_true",
+        help="Skip staging missing target pMHC conformers from Modal volume.",
+    )
+    parser.add_argument(
+        "--no-network",
+        action="store_true",
+        help="Disable outbound STCRDab/RCSB HTTP requests (offline mode).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned staging/atlas work without downloading or writing outputs.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run dock-atlas staging and construction CLI."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+    manifest = load_design_manifest(args.manifest)
+    unknown = [t for t in args.targets if t not in manifest.targets]
+    if unknown:
+        parser.error(f"Unknown target IDs {unknown}; available: {sorted(manifest.targets)}")
+
+    if not args.skip_stage:
+        stage_target_conformers_from_modal(
+            manifest,
+            targets=args.targets,
+            cache_dir=args.out_dir,
+            dry_run=args.dry_run,
+        )
+
+    records = build_dock_atlas(
+        manifest,
+        targets=args.targets,
+        out_dir=args.out_dir,
+        top_k_per_conformer=args.top_k_per_conformer,
+        offline_pdb_dir=args.offline_pdb_dir,
+        offline_metadata=args.offline_metadata,
+        max_resolution=args.max_resolution,
+        max_templates=args.max_templates,
+        mhc_only_mode=args.mhc_only_mode,
+        allow_network=not args.no_network,
+        dry_run=args.dry_run,
+    )
+
+    if args.dry_run:
+        print(
+            f"[dry-run] Targets={args.targets} out_dir={args.out_dir} "
+            f"top_k={args.top_k_per_conformer} mhc_only_mode={args.mhc_only_mode}"
+        )
+        return 0
+
+    print(format_scaffold_summary_table(records))
+    csv_path = args.out_dir / "dock_atlas_scaffolds.csv"
+    print(f"\nSaved {len(records)} scaffold records to {csv_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

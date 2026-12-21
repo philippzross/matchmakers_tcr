@@ -1,0 +1,378 @@
+"""Modal L4 wrapper for Contrastive Atlas-Guided TCR CDR3 Design.
+
+Installs LigandMPNN + PyTorch + gemmi + olga (and optional hermes), caches
+model weights under `/weights/ligandmpnn` and `/weights/hermes`, and executes
+`matchmakers_tcr.pipelines.contrastive_design.run_contrastive_design_pipeline`.
+
+Example (smoke test with budget guardrail — do not run unprompted):
+    modal run modal_apps/tcr_design_gen.py \\
+        --run-name 20261220-tcr-design-smoke \\
+        --scaffolds-csv /runs/20261220-dock-atlas/dock_atlas_scaffolds.csv \\
+        --targets YLS,AID \\
+        --score-all-conformers \\
+        --smoke-test
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import modal
+
+from modal_apps.common import (
+    GPU_FAST,
+    REPO_ROOT,
+    RUNS_MOUNT_PATH,
+    WEIGHTS_MOUNT_PATH,
+    get_runs_volume,
+    get_weights_volume,
+    standard_volumes,
+    with_matchmakers_context,
+)
+
+app = modal.App("matchmakers-tcr-design-gen")
+weights_vol = get_weights_volume()
+runs_vol = get_runs_volume()
+
+LIGANDMPNN_REPO_DIR = "/opt/LigandMPNN"
+LIGANDMPNN_WEIGHTS_DIR = f"{WEIGHTS_MOUNT_PATH}/ligandmpnn"
+HERMES_WEIGHTS_DIR = f"{WEIGHTS_MOUNT_PATH}/hermes"
+REMOTE_MANIFEST_PATH = "/app/configs/tcr_design_manifest.json"
+LOCAL_MANIFEST_PATH = REPO_ROOT / "configs" / "tcr_design_manifest.json"
+
+tcr_design_image = with_matchmakers_context(
+    modal.Image.from_registry(
+        "nvidia/cuda:12.6.3-runtime-ubuntu22.04",
+        add_python="3.12",
+    )
+    .apt_install("git", "wget", "curl", "ca-certificates")
+    .pip_install(
+        "torch",
+        "numpy",
+        "gemmi",
+        "biopython",
+        "pyyaml",
+        "scipy",
+        "olga",
+    )
+    .run_commands(
+        f"git clone --depth 1 https://github.com/dauparas/LigandMPNN.git {LIGANDMPNN_REPO_DIR}",
+        # Optional StatPhysBio/hermes installation (non-fatal so LigandMPNN image always builds).
+        "pip install --no-cache-dir git+https://github.com/StatPhysBio/hermes.git || "
+        "echo '[warn] optional hermes install skipped; proxy fallback will be used.'",
+    )
+    .env(
+        {
+            "LIGANDMPNN_REPO_DIR": LIGANDMPNN_REPO_DIR,
+            "MATCHMAKERS_MANIFEST_PATH": REMOTE_MANIFEST_PATH,
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
+).add_local_file(str(LOCAL_MANIFEST_PATH), remote_path=REMOTE_MANIFEST_PATH)
+
+
+def _ensure_ligandmpnn_weights(weights_dir: Path, checkpoint_name: str) -> Path:
+    """Download LigandMPNN checkpoint parameters into persistent volume if absent."""
+    candidates = [
+        weights_dir / checkpoint_name,
+        weights_dir / "model_params" / checkpoint_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    script_path = Path(LIGANDMPNN_REPO_DIR) / "get_model_params.sh"
+    if not script_path.is_file():
+        raise FileNotFoundError(f"LigandMPNN get_model_params.sh not found at {script_path}.")
+    print(f"[tcr_design_gen] Downloading LigandMPNN weights to {weights_dir}...", flush=True)
+    subprocess.run(
+        ["bash", str(script_path), str(weights_dir)],
+        check=True,
+    )
+    weights_vol.commit()
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"Checkpoint {checkpoint_name!r} still missing in {weights_dir} after download."
+    )
+
+
+def _rebase_cif_path(raw_path: str, base_dir: Path, target_id: str) -> str:
+    """Keep existing CIF paths untouched; otherwise resolve against uploaded volume layout."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return raw_path
+    existing = Path(cleaned)
+    if existing.is_file():
+        return cleaned
+    name = existing.name
+    for candidate in (
+        base_dir / "docked" / target_id / name,
+        base_dir / name,
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return raw_path
+
+
+def _rebase_scaffold_paths(scaffolds: list[Any], base_dir: Path) -> list[Any]:
+    """Rebase docked target/WT/MHC-only CIF paths relative to ``scaffolds_csv.parent``."""
+    from dataclasses import replace
+
+    rebased: list[Any] = []
+    for scaf in scaffolds:
+        wt_json = (scaf.docked_wt_cifs_json or "").strip()
+        if wt_json:
+            parsed_wt = json.loads(wt_json)
+            if isinstance(parsed_wt, dict):
+                wt_json = json.dumps(
+                    {
+                        str(k): _rebase_cif_path(str(v), base_dir, scaf.target_id)
+                        for k, v in parsed_wt.items()
+                    }
+                )
+            elif isinstance(parsed_wt, list):
+                wt_json = json.dumps(
+                    [_rebase_cif_path(str(v), base_dir, scaf.target_id) for v in parsed_wt]
+                )
+        rebased.append(
+            replace(
+                scaf,
+                docked_target_cif=_rebase_cif_path(
+                    scaf.docked_target_cif, base_dir, scaf.target_id
+                ),
+                docked_wt_cifs_json=wt_json,
+                docked_mhc_only_cif=_rebase_cif_path(
+                    scaf.docked_mhc_only_cif, base_dir, scaf.target_id
+                ),
+            )
+        )
+    return rebased
+
+
+@app.function(
+    image=tcr_design_image,
+    gpu=GPU_FAST,  # L4 — fast inverse-folding logit extraction
+    cpu=4.0,
+    memory=16384,
+    volumes=standard_volumes(),
+    timeout=3600,
+)
+def run_contrastive_design_remote(
+    run_name: str,
+    scaffolds_csv: str,
+    targets: list[str] | None = None,
+    backend: str = "ligandmpnn",
+    checkpoint_name: str = "ligandmpnn_v_48_020.pt",
+    n_samples_per_scaffold: int | None = None,
+    lambda_wt: float | None = None,
+    lambda_mhc: float | None = None,
+    gamma_repertoire: float | None = None,
+    temperature: float | None = None,
+    wt_agg: str = "max",
+    seed: int = 42,
+    score_all_conformers: bool = True,
+    use_multistate_positive: bool = False,
+    allow_internal_cys: bool = False,
+    max_candidates_per_target: int | None = None,
+    smoke_test: bool = False,
+    use_hermes: bool = True,
+    use_olga: bool = True,
+) -> dict[str, Any]:
+    """Run contrastive CDR3 generation on a Modal L4 GPU and persist CSVs to `/runs`."""
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        ContrastiveDesignConfig,
+        HermesBackend,
+        InverseFoldingScorer,
+        LigandMPNNBackend,
+        MockInverseFoldingBackend,
+        VDJNativenessPrior,
+        run_contrastive_design_pipeline,
+    )
+    from matchmakers_tcr.pipelines.schemas import (
+        DOCK_ATLAS_COLUMNS,
+        ScaffoldRecord,
+        load_design_manifest,
+        read_records_csv,
+    )
+
+    t0 = time.perf_counter()
+    manifest = load_design_manifest(REMOTE_MANIFEST_PATH)
+    defaults = manifest.contrastive_defaults
+
+    scaffolds_path = Path(scaffolds_csv)
+    if not scaffolds_path.is_file():
+        raise FileNotFoundError(
+            f"Scaffolds CSV not found inside Modal container: {scaffolds_path}. "
+            "Ensure it lives under /runs on the matchmakers-runs volume."
+        )
+
+    eff_n_samples = (
+        n_samples_per_scaffold
+        if n_samples_per_scaffold is not None
+        else defaults.n_samples_per_scaffold
+    )
+    eff_max_per_target = max_candidates_per_target
+    if smoke_test:
+        smoke_cap = manifest.budget_guardrails.modal_smoke_max_candidates_per_target
+        eff_max_per_target = (
+            smoke_cap if eff_max_per_target is None else min(eff_max_per_target, smoke_cap)
+        )
+        if n_samples_per_scaffold is None:
+            eff_n_samples = min(eff_n_samples, 10)
+
+    if_scorer: InverseFoldingScorer
+    if backend == "mock":
+        if_scorer = MockInverseFoldingBackend(seed=seed)
+    else:
+        _ensure_ligandmpnn_weights(Path(LIGANDMPNN_WEIGHTS_DIR), checkpoint_name)
+        if_scorer = LigandMPNNBackend(
+            weights_dir=LIGANDMPNN_WEIGHTS_DIR,
+            checkpoint_name=checkpoint_name,
+            ligandmpnn_repo_dir=LIGANDMPNN_REPO_DIR,
+            seed=seed,
+        )
+
+    Path(HERMES_WEIGHTS_DIR).mkdir(parents=True, exist_ok=True)
+    physics_scorer = HermesBackend(weights_dir=HERMES_WEIGHTS_DIR, use_hermes=use_hermes)
+    repertoire_prior = VDJNativenessPrior(use_olga=use_olga)
+
+    config = ContrastiveDesignConfig(
+        lambda_wt=defaults.lambda_wt if lambda_wt is None else lambda_wt,
+        lambda_mhc=defaults.lambda_mhc if lambda_mhc is None else lambda_mhc,
+        gamma_repertoire=(
+            defaults.gamma_repertoire if gamma_repertoire is None else gamma_repertoire
+        ),
+        temperature=defaults.temperature if temperature is None else temperature,
+        n_samples_per_scaffold=eff_n_samples,
+        wt_agg="mean" if wt_agg == "mean" else "max",
+        seed=seed,
+        disallow_internal_cys=not allow_internal_cys,
+        score_all_conformers=score_all_conformers,
+        max_candidates_per_target=eff_max_per_target,
+        use_multistate_positive=use_multistate_positive,
+    )
+
+    scaffolds = read_records_csv(
+        scaffolds_path, ScaffoldRecord, required_columns=DOCK_ATLAS_COLUMNS
+    )
+    scaffolds = _rebase_scaffold_paths(scaffolds, scaffolds_path.parent)
+    out_dir = Path(RUNS_MOUNT_PATH) / run_name / "gen"
+
+    result = run_contrastive_design_pipeline(
+        manifest=manifest,
+        scaffolds=scaffolds,
+        out_dir=out_dir,
+        config=config,
+        targets=targets,
+        if_scorer=if_scorer,
+        physics_scorer=physics_scorer,
+        repertoire_prior=repertoire_prior,
+    )
+
+    weights_vol.commit()
+    runs_vol.commit()
+
+    elapsed_total = round(time.perf_counter() - t0, 2)
+    payload: dict[str, Any] = {
+        "run_name": run_name,
+        "remote_out_dir": str(out_dir),
+        "designed_candidates_csv": str(result.designed_candidates_csv),
+        "all_conformer_scores_csv": (
+            str(result.all_conformer_scores_csv) if result.all_conformer_scores_csv else None
+        ),
+        "summary_json": str(result.summary_json),
+        "smoke_test": smoke_test,
+        "elapsed_total_sec": elapsed_total,
+        "stats": result.stats,
+        "designed_candidates_text": result.designed_candidates_csv.read_text(encoding="utf-8"),
+        "all_conformer_scores_text": (
+            result.all_conformer_scores_csv.read_text(encoding="utf-8")
+            if result.all_conformer_scores_csv
+            else None
+        ),
+    }
+    return payload
+
+
+@app.local_entrypoint()
+def main(
+    run_name: str = "20261220-tcr-design-smoke",
+    scaffolds_csv: str = "/runs/20261220-dock-atlas/dock_atlas_scaffolds.csv",
+    targets: str = "YLS,AID",
+    backend: str = "ligandmpnn",
+    n_samples_per_scaffold: int = 0,
+    lambda_wt: float = -1.0,
+    lambda_mhc: float = -1.0,
+    gamma_repertoire: float = -1.0,
+    temperature: float = -1.0,
+    wt_agg: str = "max",
+    seed: int = 42,
+    score_all_conformers: bool = True,
+    use_multistate_positive: bool = False,
+    allow_internal_cys: bool = False,
+    max_candidates_per_target: int = 0,
+    smoke_test: bool = False,
+    local_out_dir: str = "",
+) -> None:
+    """Launch contrastive CDR3 design on Modal L4 with optional `--smoke-test` guardrail."""
+    target_list = [t.strip() for t in targets.split(",") if t.strip()] or None
+    payload = run_contrastive_design_remote.remote(
+        run_name=run_name,
+        scaffolds_csv=scaffolds_csv,
+        targets=target_list,
+        backend=backend,
+        n_samples_per_scaffold=n_samples_per_scaffold if n_samples_per_scaffold > 0 else None,
+        lambda_wt=lambda_wt if lambda_wt >= 0.0 else None,
+        lambda_mhc=lambda_mhc if lambda_mhc >= 0.0 else None,
+        gamma_repertoire=gamma_repertoire if gamma_repertoire >= 0.0 else None,
+        temperature=temperature if temperature >= 0.0 else None,
+        wt_agg=wt_agg,
+        seed=seed,
+        score_all_conformers=score_all_conformers,
+        use_multistate_positive=use_multistate_positive,
+        allow_internal_cys=allow_internal_cys,
+        max_candidates_per_target=(
+            max_candidates_per_target if max_candidates_per_target > 0 else None
+        ),
+        smoke_test=smoke_test,
+    )
+
+    mirror_dir = (
+        Path(local_out_dir)
+        if local_out_dir
+        else REPO_ROOT / "experiments" / "tcr_design" / run_name
+    )
+    mirror_dir.mkdir(parents=True, exist_ok=True)
+    (mirror_dir / "designed_candidates.csv").write_text(
+        payload["designed_candidates_text"], encoding="utf-8"
+    )
+    if payload["all_conformer_scores_text"] is not None:
+        (mirror_dir / "all_conformer_scores.csv").write_text(
+            payload["all_conformer_scores_text"], encoding="utf-8"
+        )
+    (mirror_dir / "contrastive_design_summary.json").write_text(
+        json.dumps(payload["stats"], indent=2), encoding="utf-8"
+    )
+    print(
+        json.dumps(
+            {
+                "run_name": payload["run_name"],
+                "smoke_test": payload["smoke_test"],
+                "remote_out_dir": payload["remote_out_dir"],
+                "local_mirror_dir": str(mirror_dir),
+                "design_engine": payload["stats"]["design_engine"],
+                "n_candidates_per_target": payload["stats"]["n_candidates_per_target"],
+                "n_all_conformer_rows": payload["stats"]["n_all_conformer_rows"],
+                "elapsed_total_sec": payload["elapsed_total_sec"],
+            },
+            indent=2,
+        )
+    )

@@ -1,0 +1,207 @@
+{
+  "schema_version": "1.0.0",
+  "team_slug": "pross-tfold",
+  "team_display_name": "PRoss-Tfold",
+  "modal_runs_volume": "matchmakers-runs",
+  "modal_weights_volume": "matchmakers-weights",
+  "local_cache_dir": "experiments/tcr_design",
+  "chain_convention": {
+    "hla_heavy": "A",
+    "b2m": "B",
+    "peptide": "C",
+    "tcr_alpha": "D",
+    "tcr_beta": "E"
+  },
+  "hla_a0201_heavy_seq": "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDLGTLRGYYNQSEAGSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLRAYLEGTCVEWLRRYLENGKETLQRTDAPKTHMTHHAVSDHEATLRCWALSFYPAEITLTWQRDGEDQTQDTELVETRPAGDGTFQKWAAVVVPSGQEQRYTCHVQHEGLPKPLTLRWE",
+  "human_b2m_seq": "IQRTPKIQVYSRHPAENGKSNFLNCYVSGFHPSDIEVDLLKNGERIEKVEHSDLSFSKDWSFYLLYYTEFTPTEKDEYACRVNHVTLSQPKIVKWDRDM",
+  "targets": {
+    "YLS": {
+      "target_id": "YLS",
+      "epitope_number": 1,
+      "peptide": "YLSGLNYLV",
+      "wt_id": "YLS_WT",
+      "wt_peptide": "YLSGLNNLV",
+      "hla_allele": "HLA-A*02:01",
+      "portfolio_weights": {
+        "YLS_MD0": 0.65,
+        "YLS_S1": 0.35
+      },
+      "conformers": [
+        {
+          "conformer_id": "YLS_MD0",
+          "peptide": "YLSGLNYLV",
+          "role": "positive_design",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_MD0_boltz2_md_seed210_sample1.cif",
+          "source_tool": "boltz2_md",
+          "notes": "Primary P7-Tyr UP extreme (18.52 A, Gln155 H-bond, +3.32 A above WT)."
+        },
+        {
+          "conformer_id": "YLS_S1",
+          "peptide": "YLSGLNYLV",
+          "role": "positive_design",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_S1_protenix_seed102_sample0.cif",
+          "source_tool": "protenix",
+          "notes": "Alternate P7-Tyr DOWN extreme (9.79 A OH, His114/Arg97 H-bond, lifted P6-Asn)."
+        },
+        {
+          "conformer_id": "YLS_S0",
+          "peptide": "YLSGLNYLV",
+          "role": "positive_eval",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_S0_boltz2_xray_seed101_sample0.cif",
+          "source_tool": "boltz2_xray",
+          "notes": "Static consensus P7-Tyr UP (16.51 A, 55% static)."
+        },
+        {
+          "conformer_id": "YLS_S2",
+          "peptide": "YLSGLNYLV",
+          "role": "positive_eval",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_S2_protenix_seed109_sample1.cif",
+          "source_tool": "protenix",
+          "notes": "Intermediate gauche- P7-Tyr (15.01 A)."
+        },
+        {
+          "conformer_id": "YLS_WT_S1",
+          "peptide": "YLSGLNNLV",
+          "role": "negative_eval",
+          "is_wt": true,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_WT_S1_protenix_seed104_sample0.cif",
+          "source_tool": "protenix",
+          "notes": "WT self-peptide Protenix conformer (P7-Asn low, 14.28 A)."
+        },
+        {
+          "conformer_id": "YLS_WT_MD1",
+          "peptide": "YLSGLNNLV",
+          "role": "negative_eval",
+          "is_wt": true,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_WT_MD1_boltz2_md_seed206_sample1.cif",
+          "source_tool": "boltz2_md",
+          "notes": "WT self-peptide Boltz-2 MD conformer (P6-Asn flip, P7-Asn 15.97 A)."
+        },
+        {
+          "conformer_id": "YLS_WT_S0",
+          "peptide": "YLSGLNNLV",
+          "role": "negative_eval",
+          "is_wt": true,
+          "modal_path": "20261214-pMHC-YLS_WT-specificity/chimerax/aligned_structures/YLS_WT_S0_boltz2_xray_seed102_sample0.cif",
+          "source_tool": "boltz2_xray",
+          "notes": "Dominant WT self-peptide static conformer (canonical P6-Asn, P7-Asn 15.92 A)."
+        }
+      ]
+    },
+    "AID": {
+      "target_id": "AID",
+      "epitope_number": 2,
+      "peptide": "AIDAALTFV",
+      "wt_id": "AID_WT",
+      "wt_peptide": "AIDAALTSV",
+      "hla_allele": "HLA-A*02:01",
+      "portfolio_weights": {
+        "AID_M0": 0.55,
+        "AID_M4": 0.45
+      },
+      "conformers": [
+        {
+          "conformer_id": "AID_M0",
+          "peptide": "AIDAALTFV",
+          "role": "positive_design",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_M0_33pct_ESMFold2_PheA.cif",
+          "source_tool": "esmfold2",
+          "notes": "P5-P6 low extreme (P5 14.02 A, P6 12.14 A), P7-Thr UP, P8-Phe tilt A."
+        },
+        {
+          "conformer_id": "AID_M4",
+          "peptide": "AIDAALTFV",
+          "role": "positive_design",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_M4_8pct_B2MD_AltP6.cif",
+          "source_tool": "boltz2_md",
+          "notes": "P5-P6 elevated extreme (Boltz-2 MD alt P6-Leu rotamer), P7-Thr UP."
+        },
+        {
+          "conformer_id": "AID_M1",
+          "peptide": "AIDAALTFV",
+          "role": "positive_eval",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_M1_20pct_B2Xray_PheB.cif",
+          "source_tool": "boltz2_xray",
+          "notes": "Boltz-2 X-ray consensus backbone with alternate P8-Phe ring tilt B (1.48 A shift)."
+        },
+        {
+          "conformer_id": "AID_M2",
+          "peptide": "AIDAALTFV",
+          "role": "positive_eval",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_M2_18pct_Protenix_MutExcl_P6up.cif",
+          "source_tool": "protenix",
+          "notes": "Mutant-exclusive Protenix P6-Leu-UP / P7-Thr-DOWN state (eval diagnostic)."
+        },
+        {
+          "conformer_id": "AID_M3",
+          "peptide": "AIDAALTFV",
+          "role": "positive_eval",
+          "is_wt": false,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_M3_14pct_Protenix_Interm.cif",
+          "source_tool": "protenix",
+          "notes": "Intermediate P5-Ala / P6-Leu arch with P7-Thr UP."
+        },
+        {
+          "conformer_id": "AID_WT_M0",
+          "peptide": "AIDAALTSV",
+          "role": "negative_eval",
+          "is_wt": true,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_WT_M0_63pct_ESMFold2_Ser.cif",
+          "source_tool": "esmfold2",
+          "notes": "Primary WT NUP210 decoy (P8-Ser H-bonded to HLA Asp77, P5 14.03 A)."
+        },
+        {
+          "conformer_id": "AID_WT_M1",
+          "peptide": "AIDAALTSV",
+          "role": "negative_eval",
+          "is_wt": true,
+          "modal_path": "20261214-pMHC-clustering-comparison/chimerax/aligned_structures/AID_WT_M1_33pct_B2Xray_Ser.cif",
+          "source_tool": "boltz2_xray",
+          "notes": "Secondary WT NUP210 decoy (Boltz-2 X-ray/MD, higher P5 14.62 A)."
+        }
+      ]
+    }
+  },
+  "unrelated_decoys": [
+    {
+      "decoy_id": "3REW",
+      "peptide": "CLGGLLTMV",
+      "pdb_id": "3REW",
+      "notes": "EBV LMP2A HLA-A*02:01 self/template decoy."
+    },
+    {
+      "decoy_id": "7ZUC",
+      "peptide": "LLLGIGILV",
+      "pdb_id": "7ZUC",
+      "notes": "Tumor-associated HLA-A*02:01 9-mer decoy."
+    }
+  ],
+  "geometry_gates": {
+    "crossing_angle_min_deg": 25.0,
+    "crossing_angle_max_deg": 90.0,
+    "crossing_angle_ideal_deg": 67.9,
+    "incident_angle_max_deg": 35.0,
+    "require_canonical_polarity": true,
+    "min_pep_contact_fraction": 0.20
+  },
+  "contrastive_defaults": {
+    "lambda_wt": 0.7,
+    "lambda_mhc": 0.4,
+    "gamma_repertoire": 0.25,
+    "temperature": 0.2,
+    "n_samples_per_scaffold": 100
+  },
+  "budget_guardrails": {
+    "modal_smoke_max_candidates_per_target": 30,
+    "target_submission_count_per_epitope": 200,
+    "guaranteed_tested_per_epitope": 100
+  }
+}

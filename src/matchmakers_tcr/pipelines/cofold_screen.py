@@ -1,0 +1,1837 @@
+"""TCR-pMHC co-folding input builders, interface metrics, induced-fit scoring, and ranking.
+
+Pure-Python/stdlib-importable by design: optional structural/numerical libraries (`numpy`,
+`gemmi`, `yaml`) are imported lazily inside functions that need them so schema, input-builder,
+PAE/geometry, scoring, and portfolio-selection tests run cleanly in minimal environments.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+from matchmakers_tcr.pipelines.schemas import (
+    ALL_CONFORMER_SCORE_COLUMNS,
+    CHAIN_B2M,
+    CHAIN_HLA_HEAVY,
+    CHAIN_PEPTIDE,
+    CHAIN_TCR_ALPHA,
+    CHAIN_TCR_BETA,
+    EVALUATED_CANDIDATE_COLUMNS,
+    AllConformerScoreRecord,
+    DesignedCandidateRecord,
+    DesignManifest,
+    EvaluatedCandidateRecord,
+    GeometryGates,
+    TargetDesignSpec,
+    load_design_manifest,
+    to_submission_candidates,
+    write_records_csv,
+)
+from matchmakers_tcr.reference import CompetitionReference, load_reference
+from matchmakers_tcr.submission import build_submission_rows, write_submission_csv
+from matchmakers_tcr.validation import ValidationReport, validate_submission_csv
+
+# Standard HLA-A*02:01 alpha1 / alpha2 helix residue numbers (1-indexed, canonical mature chain A).
+HLA_ALPHA1_HELIX_RANGE: tuple[int, int] = (50, 85)
+HLA_ALPHA2_HELIX_RANGE: tuple[int, int] = (138, 175)
+HLA_GROOVE_MAX_RESIDUE: int = 180
+
+# Supported co-folding engine identifiers.
+SUPPORTED_ENGINES: tuple[str, ...] = ("boltz2_xray", "boltz2_md", "protenix")
+
+ENGINE_BOLTZ_CONFIGS: dict[str, dict[str, Any]] = {
+    "boltz2_xray": {
+        "method": "x-ray diffraction",
+        "step_scale": 1.5,
+        "num_subsampled_msa": 1024,
+    },
+    "boltz2_md": {
+        "method": "md",
+        "step_scale": 1.2,
+        "num_subsampled_msa": 512,
+    },
+}
+
+DEFAULT_FINAL_SCORE_WEIGHTS: dict[str, float] = {
+    "target_iptm": 3.0,
+    "target_ipae_inv": 2.5,
+    "delta_ipae": 3.5,
+    "delta_iptm": 2.0,
+    "decoy_penalty": 2.0,
+    "pep_contact_fraction": 1.5,
+    "crossing_angle_penalty": 0.01,
+    "protenix_iptm": 1.5,
+    "protenix_delta_ipae": 1.5,
+}
+
+# ---------------------------------------------------------------------------
+# Pure-Python 3D vector helpers (no numpy dependency for core geometry math)
+# ---------------------------------------------------------------------------
+
+Vec3 = tuple[float, float, float]
+
+
+def _v_add(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def _v_sub(a: Vec3, b: Vec3) -> Vec3:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _v_scale(a: Vec3, s: float) -> Vec3:
+    return (a[0] * s, a[1] * s, a[2] * s)
+
+
+def _v_dot(a: Vec3, b: Vec3) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _v_cross(a: Vec3, b: Vec3) -> Vec3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _v_norm(a: Vec3) -> float:
+    return math.sqrt(_v_dot(a, a))
+
+
+def _v_unit(a: Vec3) -> Vec3:
+    n = _v_norm(a)
+    if n < 1e-12:
+        raise ValueError("Cannot normalize near-zero 3D vector.")
+    return (a[0] / n, a[1] / n, a[2] / n)
+
+
+def _v_mean(points: Sequence[Vec3]) -> Vec3:
+    if not points:
+        raise ValueError("Cannot compute centroid of empty point list.")
+    n = float(len(points))
+    return (
+        sum(p[0] for p in points) / n,
+        sum(p[1] for p in points) / n,
+        sum(p[2] for p in points) / n,
+    )
+
+
+def _v_dist_sq(a: Vec3, b: Vec3) -> float:
+    dx = a[0] - b[0]
+    dy = a[1] - b[1]
+    dz = a[2] - b[2]
+    return dx * dx + dy * dy + dz * dz
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses for job planning and structured metric outputs
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CofoldJobSpec:
+    """Single TCR-pMHC co-folding inference job (target, WT, decoy, or template-conditioned)."""
+
+    job_id: str
+    candidate_id: str
+    target_id: str
+    condition: str  # "target", "wt", "decoy:<id>", or "template:<conformer_id>"
+    conformer_id: str | None
+    is_wt: bool
+    peptide: str
+    engine: str
+    method: str | None
+    groove_only: bool
+    include_b2m: bool
+    template_cif_path: str | None
+    input_path: str
+    cdr3_alpha_range: tuple[int, int]  # 0-based [start, end) inside Chain D
+    cdr3_beta_range: tuple[int, int]  # 0-based [start, end) inside Chain E
+    chain_lengths: dict[str, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "job_id": self.job_id,
+            "candidate_id": self.candidate_id,
+            "target_id": self.target_id,
+            "condition": self.condition,
+            "conformer_id": self.conformer_id,
+            "is_wt": self.is_wt,
+            "peptide": self.peptide,
+            "engine": self.engine,
+            "method": self.method,
+            "groove_only": self.groove_only,
+            "include_b2m": self.include_b2m,
+            "template_cif_path": self.template_cif_path,
+            "input_path": self.input_path,
+            "cdr3_alpha_range": list(self.cdr3_alpha_range),
+            "cdr3_beta_range": list(self.cdr3_beta_range),
+            "chain_lengths": dict(self.chain_lengths),
+        }
+
+
+@dataclass(frozen=True)
+class CofoldGeometryMetrics:
+    """Canonical TCR-pMHC docking geometry and peptide-focused heavy-atom contact metrics."""
+
+    crossing_angle_deg: float
+    incident_angle_deg: float
+    canonical_polarity: bool
+    pep_contacts: int
+    mhc_contacts: int
+    total_contacts: int
+    pep_contact_fraction: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "crossing_angle_deg": self.crossing_angle_deg,
+            "incident_angle_deg": self.incident_angle_deg,
+            "canonical_polarity": self.canonical_polarity,
+            "pep_contacts": self.pep_contacts,
+            "mhc_contacts": self.mhc_contacts,
+            "total_contacts": self.total_contacts,
+            "pep_contact_fraction": self.pep_contact_fraction,
+        }
+
+
+# ---------------------------------------------------------------------------
+# 1. TCR-pMHC complex input builders & MSA cache planning
+# ---------------------------------------------------------------------------
+
+
+def _resolve_cdr3_indices_in_variable_domain(
+    v_alpha: str,
+    cdr3_alpha: str,
+    j_alpha: str,
+    v_beta: str,
+    cdr3_beta: str,
+    j_beta: str,
+    ref: CompetitionReference,
+) -> tuple[tuple[int, int], tuple[int, int], int, int]:
+    """Return 0-based [start, end) CDR3 indices within variable domains D/E and their lengths."""
+    alpha_var = assemble_alpha(v_alpha, cdr3_alpha, j_alpha, ref, include_constant=False)
+    beta_var = assemble_beta(v_beta, cdr3_beta, j_beta, ref, include_constant=False)
+    # V sequences end with conserved C; assembly concatenates V[:-1] + CDR3 + J[1:].
+    cdr3a_start = len(ref.trav[v_alpha]) - 1
+    cdr3a_end = cdr3a_start + len(cdr3_alpha)
+    cdr3b_start = len(ref.trbv[v_beta]) - 1
+    cdr3b_end = cdr3b_start + len(cdr3_beta)
+    return (cdr3a_start, cdr3a_end), (cdr3b_start, cdr3b_end), len(alpha_var), len(beta_var)
+
+
+def _format_boltz2_yaml(data: dict[str, Any], *, use_yaml_lib: bool = False) -> str:
+    """Serialize a Boltz-2 v1 config dict cleanly without requiring PyYAML by default."""
+    if use_yaml_lib:
+        import yaml  # type: ignore[import-untyped]
+
+        return str(yaml.safe_dump(data, sort_keys=False, default_flow_style=False))
+
+    lines: list[str] = [f"version: {data['version']}", "sequences:"]
+    for entry in data["sequences"]:
+        prot = entry["protein"]
+        lines.append("  - protein:")
+        lines.append(f"      id: {prot['id']}")
+        lines.append(f"      sequence: {prot['sequence']}")
+        if "msa" in prot:
+            lines.append(f"      msa: {prot['msa']}")
+
+    templates = data.get("templates")
+    if templates:
+        lines.append("templates:")
+        for tmpl in templates:
+            lines.append(f"  - cif: {tmpl['cif']}")
+            chain_id = tmpl.get("chain_id")
+            if chain_id is not None:
+                if isinstance(chain_id, list):
+                    joined = ", ".join(str(c) for c in chain_id)
+                    lines.append(f"    chain_id: [{joined}]")
+                else:
+                    lines.append(f"    chain_id: {chain_id}")
+            if "force" in tmpl:
+                lines.append(f"    force: {'true' if tmpl['force'] else 'false'}")
+            if "threshold" in tmpl and tmpl["threshold"] is not None:
+                lines.append(f"    threshold: {tmpl['threshold']}")
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_chain_sequences(
+    peptide: str,
+    v_alpha: str,
+    cdr3_alpha: str,
+    j_alpha: str,
+    v_beta: str,
+    cdr3_beta: str,
+    j_beta: str,
+    *,
+    ref: CompetitionReference | None = None,
+    manifest: DesignManifest | None = None,
+    hla_seq: str | None = None,
+    b2m_seq: str | None = None,
+    include_b2m: bool = True,
+    groove_only: bool = False,
+) -> tuple[CompetitionReference, str, str | None, str, str, str]:
+    reference = ref or load_reference()
+    if hla_seq is None or (include_b2m and not groove_only and b2m_seq is None):
+        man = manifest or load_design_manifest()
+        if hla_seq is None:
+            hla_seq = man.hla_a0201_heavy_seq
+        if b2m_seq is None:
+            b2m_seq = man.human_b2m_seq
+
+    final_hla = hla_seq[:HLA_GROOVE_MAX_RESIDUE] if groove_only else hla_seq
+    final_b2m = None if (groove_only or not include_b2m) else b2m_seq
+    pep_clean = peptide.strip().upper()
+    alpha_var = assemble_alpha(
+        v_alpha.strip(), cdr3_alpha.strip(), j_alpha.strip(), reference, include_constant=False
+    )
+    beta_var = assemble_beta(
+        v_beta.strip(), cdr3_beta.strip(), j_beta.strip(), reference, include_constant=False
+    )
+    return reference, final_hla, final_b2m, pep_clean, alpha_var, beta_var
+
+
+def build_boltz2_tcr_pmhc_yaml(
+    peptide: str,
+    v_alpha: str,
+    cdr3_alpha: str,
+    j_alpha: str,
+    v_beta: str,
+    cdr3_beta: str,
+    j_beta: str,
+    *,
+    ref: CompetitionReference | None = None,
+    manifest: DesignManifest | None = None,
+    hla_seq: str | None = None,
+    b2m_seq: str | None = None,
+    include_b2m: bool = True,
+    groove_only: bool = False,
+    hla_msa_path: str | Path | None = None,
+    b2m_msa_path: str | Path | None = None,
+    alpha_msa_path: str | Path | None = None,
+    beta_msa_path: str | Path | None = None,
+    template_cif_path: str | Path | None = None,
+    template_force: bool = False,
+    template_threshold: float | None = None,
+    use_msa_server: bool = False,
+    use_yaml_lib: bool = False,
+) -> str:
+    """Build a Boltz-2 v1 YAML input for a 5-chain (or 4-chain groove-only) TCR-pMHC complex.
+
+    Matches the exact `version: 1` / `sequences:` format used by `modal_apps/ensemble_boltz2.py`,
+    with `msa: empty` for the 9-mer peptide chain C and optional `templates:` conditioning on the
+    pMHC chains (`[A, B, C]` or `[A, C]` when `groove_only=True`). When `use_msa_server=True` and
+    a non-peptide chain (A, B, D, E) has no cached MSA path, the `msa` key is omitted so Boltz-2
+    populates it via `--use_msa_server`. Note that Boltz-2 selects `method="x-ray diffraction"` vs
+    `method="md"` via the `boltz predict --method` CLI flag.
+    """
+    _, final_hla, final_b2m, pep_clean, alpha_var, beta_var = _resolve_chain_sequences(
+        peptide,
+        v_alpha,
+        cdr3_alpha,
+        j_alpha,
+        v_beta,
+        cdr3_beta,
+        j_beta,
+        ref=ref,
+        manifest=manifest,
+        hla_seq=hla_seq,
+        b2m_seq=b2m_seq,
+        include_b2m=include_b2m,
+        groove_only=groove_only,
+    )
+
+    def _protein_entry(
+        chain_id: str,
+        seq: str,
+        msa_path: str | Path | None,
+        *,
+        is_peptide: bool = False,
+    ) -> dict[str, Any]:
+        prot: dict[str, Any] = {"id": chain_id, "sequence": seq}
+        if is_peptide:
+            prot["msa"] = "empty"
+        elif msa_path:
+            prot["msa"] = str(msa_path)
+        elif not use_msa_server:
+            prot["msa"] = "empty"
+        return {"protein": prot}
+
+    sequences: list[dict[str, Any]] = [
+        _protein_entry(CHAIN_HLA_HEAVY, final_hla, hla_msa_path)
+    ]
+    if final_b2m is not None:
+        sequences.append(_protein_entry(CHAIN_B2M, final_b2m, b2m_msa_path))
+    sequences.extend(
+        [
+            _protein_entry(CHAIN_PEPTIDE, pep_clean, None, is_peptide=True),
+            _protein_entry(CHAIN_TCR_ALPHA, alpha_var, alpha_msa_path),
+            _protein_entry(CHAIN_TCR_BETA, beta_var, beta_msa_path),
+        ]
+    )
+
+    payload: dict[str, Any] = {"version": 1, "sequences": sequences}
+    if template_cif_path is not None:
+        tmpl_chains = (
+            [CHAIN_HLA_HEAVY, CHAIN_B2M, CHAIN_PEPTIDE]
+            if final_b2m is not None
+            else [CHAIN_HLA_HEAVY, CHAIN_PEPTIDE]
+        )
+        tmpl_entry: dict[str, Any] = {
+            "cif": str(template_cif_path),
+            "chain_id": tmpl_chains,
+        }
+        if template_force:
+            tmpl_entry["force"] = True
+        if template_threshold is not None:
+            tmpl_entry["threshold"] = float(template_threshold)
+        payload["templates"] = [tmpl_entry]
+
+    return _format_boltz2_yaml(payload, use_yaml_lib=use_yaml_lib)
+
+
+def build_protenix_tcr_pmhc_json(
+    job_name: str,
+    peptide: str,
+    v_alpha: str,
+    cdr3_alpha: str,
+    j_alpha: str,
+    v_beta: str,
+    cdr3_beta: str,
+    j_beta: str,
+    *,
+    ref: CompetitionReference | None = None,
+    manifest: DesignManifest | None = None,
+    hla_seq: str | None = None,
+    b2m_seq: str | None = None,
+    include_b2m: bool = True,
+    groove_only: bool = False,
+    hla_unpaired_msa_path: str | Path | None = None,
+    hla_paired_msa_path: str | Path | None = None,
+    b2m_unpaired_msa_path: str | Path | None = None,
+    b2m_paired_msa_path: str | Path | None = None,
+    peptide_msa_path: str | Path | None = None,
+    alpha_unpaired_msa_path: str | Path | None = None,
+    alpha_paired_msa_path: str | Path | None = None,
+    beta_unpaired_msa_path: str | Path | None = None,
+    beta_paired_msa_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build a single Protenix job dict matching `modal_apps/ensemble_protenix.py`.
+
+    Uses single-sequence query A3M path for the 9-mer peptide when `peptide_msa_path` is supplied
+    (avoiding Protenix's MMseqs2 `KeyError: 'status'` failure on short peptides).
+    """
+    _, final_hla, final_b2m, pep_clean, alpha_var, beta_var = _resolve_chain_sequences(
+        peptide,
+        v_alpha,
+        cdr3_alpha,
+        j_alpha,
+        v_beta,
+        cdr3_beta,
+        j_beta,
+        ref=ref,
+        manifest=manifest,
+        hla_seq=hla_seq,
+        b2m_seq=b2m_seq,
+        include_b2m=include_b2m,
+        groove_only=groove_only,
+    )
+
+    def _chain(
+        chain_id: str,
+        seq: str,
+        unpaired: str | Path | None = None,
+        paired: str | Path | None = None,
+    ) -> dict[str, Any]:
+        block: dict[str, Any] = {
+            "sequence": seq,
+            "count": 1,
+            "id": [chain_id],
+        }
+        if unpaired:
+            block["unpairedMsaPath"] = str(unpaired)
+        if paired:
+            block["pairedMsaPath"] = str(paired)
+        return {"proteinChain": block}
+
+    chains: list[dict[str, Any]] = [
+        _chain(CHAIN_HLA_HEAVY, final_hla, hla_unpaired_msa_path, hla_paired_msa_path)
+    ]
+    if final_b2m is not None:
+        chains.append(
+            _chain(CHAIN_B2M, final_b2m, b2m_unpaired_msa_path, b2m_paired_msa_path)
+        )
+    chains.extend(
+        [
+            _chain(CHAIN_PEPTIDE, pep_clean, peptide_msa_path, peptide_msa_path),
+            _chain(CHAIN_TCR_ALPHA, alpha_var, alpha_unpaired_msa_path, alpha_paired_msa_path),
+            _chain(CHAIN_TCR_BETA, beta_var, beta_unpaired_msa_path, beta_paired_msa_path),
+        ]
+    )
+    return {"name": job_name, "sequences": chains}
+
+
+def build_boltz2_cli_command(
+    input_path: str | Path,
+    out_dir: str | Path,
+    cache_dir: str | Path,
+    *,
+    engine: str = "boltz2_xray",
+    diffusion_samples: int = 1,
+    recycling_steps: int = 3,
+    sampling_steps: int = 200,
+    seed: int = 101,
+    num_workers: int = 2,
+    use_msa_server: bool = False,
+) -> list[str]:
+    """Construct a `boltz predict` CLI command matching `modal_apps/ensemble_boltz2.py`."""
+    if engine not in ENGINE_BOLTZ_CONFIGS:
+        raise ValueError(
+            f"Unsupported Boltz-2 engine {engine!r}; expected one of {list(ENGINE_BOLTZ_CONFIGS)}."
+        )
+    cfg = ENGINE_BOLTZ_CONFIGS[engine]
+    cmd = [
+        "boltz",
+        "predict",
+        str(input_path),
+        "--out_dir",
+        str(out_dir),
+        "--cache",
+        str(cache_dir),
+        "--model",
+        "boltz2",
+        "--method",
+        str(cfg["method"]),
+        "--diffusion_samples",
+        str(diffusion_samples),
+        "--max_parallel_samples",
+        str(diffusion_samples),
+        "--recycling_steps",
+        str(recycling_steps),
+        "--sampling_steps",
+        str(sampling_steps),
+        "--step_scale",
+        str(cfg["step_scale"]),
+        "--subsample_msa",
+        "--num_subsampled_msa",
+        str(cfg["num_subsampled_msa"]),
+        "--seed",
+        str(seed),
+        "--write_full_pae",
+        "--output_format",
+        "mmcif",
+        "--num_workers",
+        str(num_workers),
+        "--override",
+    ]
+    if use_msa_server:
+        cmd.append("--use_msa_server")
+    return cmd
+
+
+def build_protenix_cli_command(
+    input_json: str | Path,
+    out_dir: str | Path,
+    *,
+    model_name: str = "protenix_base_default_v1.0.0",
+    seeds: Sequence[int] = (101,),
+    n_sample: int = 1,
+    use_msa: bool = True,
+) -> list[str]:
+    """Construct a `protenix pred` CLI command matching `modal_apps/ensemble_protenix.py`."""
+    return [
+        "protenix",
+        "pred",
+        "-i",
+        str(input_json),
+        "-o",
+        str(out_dir),
+        "-n",
+        model_name,
+        "-s",
+        ",".join(str(s) for s in seeds),
+        "-e",
+        str(n_sample),
+        "--use_msa",
+        "true" if use_msa else "false",
+        "--use_default_params",
+        "true",
+        "--dtype",
+        "bf16",
+        "--trimul_kernel",
+        "cuequivariance",
+        "--triatt_kernel",
+        "cuequivariance",
+    ]
+
+
+def build_v_gene_msa_cache_plan(
+    trav_genes: Sequence[str] | None = None,
+    trbv_genes: Sequence[str] | None = None,
+    *,
+    ref: CompetitionReference | None = None,
+    manifest: DesignManifest | None = None,
+    cache_dir: str | Path = "msas",
+) -> dict[str, Any]:
+    """Create a deterministic cache plan for HLA/B2M and per-TRAV/TRBV germline MSAs."""
+    reference = ref or load_reference()
+    man = manifest or load_design_manifest()
+    root = Path(cache_dir)
+
+    selected_trav = sorted(set(trav_genes)) if trav_genes is not None else sorted(reference.trav)
+    selected_trbv = sorted(set(trbv_genes)) if trbv_genes is not None else sorted(reference.trbv)
+
+    for g in selected_trav:
+        if g not in reference.trav:
+            raise KeyError(f"Unknown TCRAFT TRAV gene: {g!r}")
+    for g in selected_trbv:
+        if g not in reference.trbv:
+            raise KeyError(f"Unknown TCRAFT TRBV gene: {g!r}")
+
+    def _safe_name(gene: str) -> str:
+        return gene.replace("/", "_").replace("*", "_")
+
+    v_entries: list[dict[str, str]] = []
+    for g in selected_trav:
+        safe = _safe_name(g)
+        v_entries.append(
+            {
+                "gene": g,
+                "chain": "alpha",
+                "sequence": reference.trav[g],
+                "unpaired_a3m": str(root / "v_genes" / f"{safe}_unpaired.a3m"),
+                "paired_a3m": str(root / "v_genes" / f"{safe}_paired.a3m"),
+                "boltz_csv": str(root / "v_genes" / f"{safe}.csv"),
+            }
+        )
+    for g in selected_trbv:
+        safe = _safe_name(g)
+        v_entries.append(
+            {
+                "gene": g,
+                "chain": "beta",
+                "sequence": reference.trbv[g],
+                "unpaired_a3m": str(root / "v_genes" / f"{safe}_unpaired.a3m"),
+                "paired_a3m": str(root / "v_genes" / f"{safe}_paired.a3m"),
+                "boltz_csv": str(root / "v_genes" / f"{safe}.csv"),
+            }
+        )
+
+    return {
+        "schema_version": "1.0.0",
+        "cache_dir": str(root),
+        "mhc_chains": {
+            "hla_a0201_heavy": {
+                "sequence": man.hla_a0201_heavy_seq,
+                "unpaired_a3m": str(root / "heavy_unpaired.a3m"),
+                "paired_a3m": str(root / "heavy_paired.a3m"),
+                "boltz_csv": str(root / "heavy.csv"),
+            },
+            "human_b2m": {
+                "sequence": man.human_b2m_seq,
+                "unpaired_a3m": str(root / "b2m_unpaired.a3m"),
+                "paired_a3m": str(root / "b2m_paired.a3m"),
+                "boltz_csv": str(root / "b2m.csv"),
+            },
+        },
+        "peptide_policy": "empty_or_single_sequence_query",
+        "n_trav_genes": len(selected_trav),
+        "n_trbv_genes": len(selected_trbv),
+        "v_genes": v_entries,
+    }
+
+
+def _find_cached_msa(msa_dir: Path | None, rel_candidates: Sequence[str]) -> Path | None:
+    if msa_dir is None:
+        return None
+    for rel in rel_candidates:
+        cand = msa_dir / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def prepare_cofold_jobs(
+    candidates: Sequence[DesignedCandidateRecord],
+    manifest: DesignManifest,
+    out_dir: str | Path,
+    *,
+    ref: CompetitionReference | None = None,
+    engines: Sequence[str] = ("boltz2_xray", "boltz2_md"),
+    include_decoys: bool = True,
+    groove_only: bool = False,
+    msa_dir: str | Path | None = None,
+    targets_dir: str | Path | None = None,
+    template_matrix: bool = False,
+    template_top_k: int = 20,
+    max_candidates_per_target: int | None = None,
+    use_msa_server: bool = False,
+) -> list[CofoldJobSpec]:
+    """Generate paired (Target, WT, optional decoys, optional 7x template) co-fold job inputs."""
+    reference = ref or load_reference()
+    root = Path(out_dir)
+    inputs_root = root / "inputs"
+    msa_root = Path(msa_dir) if msa_dir else None
+    t_root = Path(targets_dir) if targets_dir else Path(manifest.local_cache_dir) / "targets"
+
+    for eng in engines:
+        if eng not in SUPPORTED_ENGINES:
+            raise ValueError(f"Unknown engine {eng!r}; expected subset of {SUPPORTED_ENGINES}.")
+
+    # Optionally cap candidates per target while keeping top composite_gen_score first.
+    by_target: dict[str, list[DesignedCandidateRecord]] = {}
+    for cand in candidates:
+        by_target.setdefault(cand.target_id, []).append(cand)
+    selected: list[DesignedCandidateRecord] = []
+    for group in by_target.values():
+        ordered = sorted(group, key=lambda c: (-c.composite_gen_score, c.candidate_id))
+        if max_candidates_per_target is not None:
+            ordered = ordered[:max_candidates_per_target]
+        selected.extend(ordered)
+
+    # Identify finalist IDs for optional 7x all-conformer template co-folding.
+    template_finalists: set[str] = set()
+    if template_matrix:
+        for tid in by_target:
+            ordered = [c for c in selected if c.target_id == tid]
+            for c in ordered[:template_top_k]:
+                template_finalists.add(c.candidate_id)
+
+    hla_boltz_csv = _find_cached_msa(msa_root, ("heavy.csv",))
+    b2m_boltz_csv = _find_cached_msa(msa_root, ("b2m.csv",))
+    hla_u_a3m = _find_cached_msa(msa_root, ("heavy_unpaired.a3m",))
+    hla_p_a3m = _find_cached_msa(msa_root, ("heavy_paired.a3m",))
+    b2m_u_a3m = _find_cached_msa(msa_root, ("b2m_unpaired.a3m",))
+    b2m_p_a3m = _find_cached_msa(msa_root, ("b2m_paired.a3m",))
+
+    def _safe_gene(g: str) -> str:
+        return g.replace("/", "_").replace("*", "_")
+
+    pep_msa_dir = inputs_root / "peptide_a3m"
+    if "protenix" in engines:
+        pep_msa_dir.mkdir(parents=True, exist_ok=True)
+
+    jobs: list[CofoldJobSpec] = []
+    protenix_batch_payloads: list[dict[str, Any]] = []
+    include_b2m = not groove_only
+    n_heavy = HLA_GROOVE_MAX_RESIDUE if groove_only else len(manifest.hla_a0201_heavy_seq)
+    n_b2m = 0 if groove_only else len(manifest.human_b2m_seq)
+
+    for cand in selected:
+        tspec = manifest.targets[cand.target_id]
+        cdr3a_rng, cdr3b_rng, len_alpha, len_beta = _resolve_cdr3_indices_in_variable_domain(
+            cand.V_alpha,
+            cand.CDR3_alpha,
+            cand.J_alpha,
+            cand.V_beta,
+            cand.CDR3_beta,
+            cand.J_beta,
+            reference,
+        )
+
+        # Paired conditions: Target + WT (+ optional unrelated decoys 3REW/7ZUC).
+        conditions: list[tuple[str, str | None, bool, str, str | None]] = [
+            ("target", cand.design_conformer_id, False, tspec.peptide, None),
+            ("wt", tspec.wt_id, True, tspec.wt_peptide, None),
+        ]
+        if include_decoys:
+            for dec in manifest.unrelated_decoys:
+                conditions.append((f"decoy:{dec.decoy_id}", dec.decoy_id, False, dec.peptide, None))
+
+        if cand.candidate_id in template_finalists:
+            for conf in tspec.conformers:
+                tmpl_path = t_root / Path(conf.modal_path).name
+                conditions.append(
+                    (
+                        f"template:{conf.conformer_id}",
+                        conf.conformer_id,
+                        conf.is_wt,
+                        conf.peptide,
+                        str(tmpl_path),
+                    )
+                )
+
+        va_safe = _safe_gene(cand.V_alpha)
+        vb_safe = _safe_gene(cand.V_beta)
+        va_csv = _find_cached_msa(msa_root, (f"v_genes/{va_safe}.csv",))
+        vb_csv = _find_cached_msa(msa_root, (f"v_genes/{vb_safe}.csv",))
+        va_u = _find_cached_msa(msa_root, (f"v_genes/{va_safe}_unpaired.a3m",))
+        va_p = _find_cached_msa(msa_root, (f"v_genes/{va_safe}_paired.a3m",))
+        vb_u = _find_cached_msa(msa_root, (f"v_genes/{vb_safe}_unpaired.a3m",))
+        vb_p = _find_cached_msa(msa_root, (f"v_genes/{vb_safe}_paired.a3m",))
+
+        for cond, conf_id, is_wt, pep, tmpl_cif in conditions:
+            cond_slug = cond.replace(":", "_")
+            chain_lengths: dict[str, int] = {CHAIN_HLA_HEAVY: n_heavy}
+            if include_b2m:
+                chain_lengths[CHAIN_B2M] = n_b2m
+            chain_lengths[CHAIN_PEPTIDE] = len(pep)
+            chain_lengths[CHAIN_TCR_ALPHA] = len_alpha
+            chain_lengths[CHAIN_TCR_BETA] = len_beta
+
+            for eng in engines:
+                # Template-matrix runs are Boltz-2-specific (Protenix CLI doesn't take Boltz YAML).
+                if tmpl_cif is not None and eng == "protenix":
+                    continue
+                job_id = f"{cand.candidate_id}__{cond_slug}__{eng}"
+
+                if eng in ENGINE_BOLTZ_CONFIGS:
+                    eng_dir = inputs_root / eng
+                    eng_dir.mkdir(parents=True, exist_ok=True)
+                    yaml_path = eng_dir / f"{job_id}.yaml"
+                    yaml_text = build_boltz2_tcr_pmhc_yaml(
+                        peptide=pep,
+                        v_alpha=cand.V_alpha,
+                        cdr3_alpha=cand.CDR3_alpha,
+                        j_alpha=cand.J_alpha,
+                        v_beta=cand.V_beta,
+                        cdr3_beta=cand.CDR3_beta,
+                        j_beta=cand.J_beta,
+                        ref=reference,
+                        manifest=manifest,
+                        include_b2m=include_b2m,
+                        groove_only=groove_only,
+                        hla_msa_path=hla_boltz_csv,
+                        b2m_msa_path=b2m_boltz_csv,
+                        alpha_msa_path=va_csv,
+                        beta_msa_path=vb_csv,
+                        template_cif_path=tmpl_cif,
+                        template_force=tmpl_cif is not None,
+                        use_msa_server=use_msa_server,
+                    )
+                    yaml_path.write_text(yaml_text, encoding="utf-8")
+                    input_path = str(yaml_path)
+                    method = str(ENGINE_BOLTZ_CONFIGS[eng]["method"])
+                else:
+                    eng_dir = inputs_root / "protenix"
+                    eng_dir.mkdir(parents=True, exist_ok=True)
+                    pep_a3m = pep_msa_dir / f"{pep}.a3m"
+                    if not pep_a3m.exists():
+                        pep_a3m.write_text(f">query\n{pep}\n", encoding="utf-8")
+                    job_json = build_protenix_tcr_pmhc_json(
+                        job_name=job_id,
+                        peptide=pep,
+                        v_alpha=cand.V_alpha,
+                        cdr3_alpha=cand.CDR3_alpha,
+                        j_alpha=cand.J_alpha,
+                        v_beta=cand.V_beta,
+                        cdr3_beta=cand.CDR3_beta,
+                        j_beta=cand.J_beta,
+                        ref=reference,
+                        manifest=manifest,
+                        include_b2m=include_b2m,
+                        groove_only=groove_only,
+                        hla_unpaired_msa_path=hla_u_a3m,
+                        hla_paired_msa_path=hla_p_a3m,
+                        b2m_unpaired_msa_path=b2m_u_a3m,
+                        b2m_paired_msa_path=b2m_p_a3m,
+                        peptide_msa_path=pep_a3m,
+                        alpha_unpaired_msa_path=va_u,
+                        alpha_paired_msa_path=va_p,
+                        beta_unpaired_msa_path=vb_u,
+                        beta_paired_msa_path=vb_p,
+                    )
+                    protenix_batch_payloads.append(job_json)
+                    job_json_path = eng_dir / f"{job_id}.json"
+                    job_json_path.write_text(json.dumps([job_json], indent=2), encoding="utf-8")
+                    input_path = str(job_json_path)
+                    method = None
+
+                jobs.append(
+                    CofoldJobSpec(
+                        job_id=job_id,
+                        candidate_id=cand.candidate_id,
+                        target_id=cand.target_id,
+                        condition=cond,
+                        conformer_id=conf_id,
+                        is_wt=is_wt,
+                        peptide=pep,
+                        engine=eng,
+                        method=method,
+                        groove_only=groove_only,
+                        include_b2m=include_b2m,
+                        template_cif_path=tmpl_cif,
+                        input_path=input_path,
+                        cdr3_alpha_range=cdr3a_rng,
+                        cdr3_beta_range=cdr3b_rng,
+                        chain_lengths=chain_lengths,
+                    )
+                )
+
+    if protenix_batch_payloads:
+        batch_path = inputs_root / "protenix_batch.json"
+        batch_path.write_text(json.dumps(protenix_batch_payloads, indent=2), encoding="utf-8")
+
+    plan_path = root / "cofold_jobs.json"
+    plan_path.parent.mkdir(parents=True, exist_ok=True)
+    plan_path.write_text(
+        json.dumps([j.to_dict() for j in jobs], indent=2),
+        encoding="utf-8",
+    )
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 2. Confidence, interface geometry, peptide-focus & induced-fit metrics
+# ---------------------------------------------------------------------------
+
+
+def _load_pae_matrix(pae_source: Any) -> Any:
+    """Return a 2D indexable PAE matrix from a Path (.npz/.json), ndarray, or nested list."""
+    if isinstance(pae_source, (str, Path)):
+        p = Path(pae_source)
+        if p.suffix.lower() == ".npz":
+            import numpy as np  # type: ignore[import-not-found]
+
+            data = np.load(p)
+            key = "pae" if "pae" in data.files else data.files[0]
+            return data[key]
+        if p.suffix.lower() == ".json":
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and "pae" in loaded:
+                return loaded["pae"]
+            return loaded
+        raise ValueError(f"Unsupported PAE file format: {p}")
+    return pae_source
+
+
+def extract_cdr3_pep_ipae(
+    pae_source: Any,
+    chain_lengths: Mapping[str, int],
+    cdr3_alpha_range: tuple[int, int],
+    cdr3_beta_range: tuple[int, int],
+) -> dict[str, float]:
+    """Compute symmetrized peptide (C) <-> CDR3alpha/beta (D/E) interface PAE metrics.
+
+    Accepts a `.npz`/`.json` path, a 2D `numpy.ndarray`, or a nested Python sequence without
+    requiring `numpy` unless reading `.npz`.
+    """
+    pae = _load_pae_matrix(pae_source)
+    n_rows = len(pae)
+    n_cols = len(pae[0]) if n_rows > 0 else 0
+
+    n_heavy = int(chain_lengths[CHAIN_HLA_HEAVY])
+    n_b2m = int(chain_lengths.get(CHAIN_B2M, 0))
+    n_pep = int(chain_lengths[CHAIN_PEPTIDE])
+    n_alpha = int(chain_lengths[CHAIN_TCR_ALPHA])
+    n_beta = int(chain_lengths[CHAIN_TCR_BETA])
+
+    pep_start = n_heavy + n_b2m
+    alpha_start = pep_start + n_pep
+    beta_start = alpha_start + n_alpha
+    total_len = beta_start + n_beta
+    if n_rows < total_len or n_cols < total_len:
+        raise ValueError(
+            f"PAE matrix shape ({n_rows}, {n_cols}) smaller than expected chain total {total_len}."
+        )
+
+    pep_idx = list(range(pep_start, pep_start + n_pep))
+    cdr3a_idx = list(range(alpha_start + cdr3_alpha_range[0], alpha_start + cdr3_alpha_range[1]))
+    cdr3b_idx = list(range(beta_start + cdr3_beta_range[0], beta_start + cdr3_beta_range[1]))
+    cdr3_idx = cdr3a_idx + cdr3b_idx
+    pmhc_idx = list(range(0, alpha_start))
+    tcr_idx = list(range(alpha_start, total_len))
+
+    def _mean_block(rows: Sequence[int], cols: Sequence[int]) -> float:
+        total = 0.0
+        count = 0
+        for r in rows:
+            row_vals = pae[r]
+            for c in cols:
+                total += float(row_vals[c])
+                count += 1
+        if count == 0:
+            raise ValueError("Empty PAE index slice.")
+        return total / count
+
+    def _sym_mean(a: Sequence[int], b: Sequence[int]) -> float:
+        return 0.5 * (_mean_block(a, b) + _mean_block(b, a))
+
+    pep_to_cdr3 = _mean_block(pep_idx, cdr3_idx)
+    cdr3_to_pep = _mean_block(cdr3_idx, pep_idx)
+    return {
+        "cdr3_pep_ipae": round(0.5 * (pep_to_cdr3 + cdr3_to_pep), 4),
+        "cdr3a_pep_ipae": round(_sym_mean(pep_idx, cdr3a_idx), 4),
+        "cdr3b_pep_ipae": round(_sym_mean(pep_idx, cdr3b_idx), 4),
+        "pep_to_cdr3_ipae": round(pep_to_cdr3, 4),
+        "cdr3_to_pep_ipae": round(cdr3_to_pep, 4),
+        "tcr_pmhc_ipae": round(_sym_mean(pmhc_idx, tcr_idx), 4),
+    }
+
+
+def compute_docking_geometry_from_coords(
+    alpha1_ca: Sequence[Vec3],
+    alpha2_ca: Sequence[Vec3],
+    peptide_ca: Sequence[Vec3],
+    va_ca: Sequence[Vec3],
+    vb_ca: Sequence[Vec3],
+    *,
+    va_cdr_ca: Sequence[Vec3] | None = None,
+    vb_cdr_ca: Sequence[Vec3] | None = None,
+) -> tuple[float, float, bool]:
+    """Compute `(crossing_angle_deg, incident_angle_deg, canonical_polarity)` in pure Python.
+
+    Polarity is canonical when TCR Valpha sits closer to HLA alpha2 and Vbeta closer to HLA alpha1
+    (invariant across crossing angles). Crossing angle is the signed angle from the peptide N->C
+    groove axis to the Valpha->Vbeta vector projected into the MHC groove plane (positive for
+    canonical polarity; typical TCR3d range 25-90 deg, mean ~67.9 deg).
+    """
+    a1_com = _v_mean(alpha1_ca)
+    a2_com = _v_mean(alpha2_ca)
+    groove_com = _v_scale(_v_add(a1_com, a2_com), 0.5)
+    pep_n_to_c = _v_sub(peptide_ca[-1], peptide_ca[0])
+    u_mhc = _v_unit(pep_n_to_c)
+
+    # Project alpha2 -> alpha1 vector orthogonal to the peptide N->C groove axis.
+    raw_cross = _v_sub(a1_com, a2_com)
+    proj_on_u = _v_scale(u_mhc, _v_dot(raw_cross, u_mhc))
+    v_cross = _v_unit(_v_sub(raw_cross, proj_on_u))
+
+    va_com = _v_mean(va_ca)
+    vb_com = _v_mean(vb_ca)
+    tcr_com = _v_scale(_v_add(va_com, vb_com), 0.5)
+
+    # Canonical polarity: Valpha over alpha2, Vbeta over alpha1.
+    d_canon = _v_norm(_v_sub(va_com, a2_com)) + _v_norm(_v_sub(vb_com, a1_com))
+    d_swap = _v_norm(_v_sub(va_com, a1_com)) + _v_norm(_v_sub(vb_com, a2_com))
+    canonical_polarity = d_canon < d_swap
+
+    # Crossing angle in groove plane (positive when Vbeta is on the alpha1 side of groove).
+    v_tcr = _v_sub(vb_com, va_com)
+    cx = _v_dot(v_tcr, u_mhc)
+    cy = _v_dot(v_tcr, v_cross)
+    crossing_angle_deg = math.degrees(math.atan2(cy, cx))
+
+    # MHC groove normal oriented toward the TCR center of mass.
+    n_mhc = _v_unit(_v_cross(u_mhc, v_cross))
+    if _v_dot(n_mhc, _v_sub(tcr_com, groove_com)) < 0.0:
+        n_mhc = _v_scale(n_mhc, -1.0)
+
+    # TCR axis points from CDR interface toward the V-domain distal region (or fallback COM vector).
+    if va_cdr_ca and vb_cdr_ca:
+        cdr_com = _v_mean(list(va_cdr_ca) + list(vb_cdr_ca))
+        tcr_vec = _v_sub(tcr_com, cdr_com)
+        if _v_norm(tcr_vec) < 1e-6:
+            tcr_vec = _v_sub(tcr_com, groove_com)
+    else:
+        tcr_vec = _v_sub(tcr_com, groove_com)
+
+    n_tcr = _v_unit(tcr_vec)
+    cos_inc = _clamp(_v_dot(n_mhc, n_tcr), -1.0, 1.0)
+    incident_angle_deg = math.degrees(math.acos(cos_inc))
+
+    return (
+        round(crossing_angle_deg, 3),
+        round(incident_angle_deg, 3),
+        canonical_polarity,
+    )
+
+
+def compute_pep_contact_fraction_from_atoms(
+    tcr_atoms: Sequence[Vec3],
+    pep_atoms: Sequence[Vec3],
+    mhc_atoms: Sequence[Vec3],
+    *,
+    cutoff_angstrom: float = 4.5,
+) -> tuple[int, int, int, float]:
+    """Return `(pep_contacts, mhc_contacts, total_contacts, pep_contact_fraction)`."""
+    cut_sq = cutoff_angstrom * cutoff_angstrom
+    pep_contacts = 0
+    for ta in tcr_atoms:
+        for pa in pep_atoms:
+            if _v_dist_sq(ta, pa) <= cut_sq:
+                pep_contacts += 1
+
+    mhc_contacts = 0
+    for ta in tcr_atoms:
+        for ma in mhc_atoms:
+            if _v_dist_sq(ta, ma) <= cut_sq:
+                mhc_contacts += 1
+
+    total = pep_contacts + mhc_contacts
+    frac = (pep_contacts / total) if total > 0 else 0.0
+    return pep_contacts, mhc_contacts, total, round(frac, 4)
+
+
+def _read_gemmi_structure(struct_path: str | Path) -> Any:
+    import gemmi  # type: ignore[import-not-found]
+
+    p = Path(struct_path)
+    if p.suffix.lower() in (".cif", ".mmcif"):
+        doc = gemmi.cif.read(str(p))
+        return gemmi.make_structure_from_block(doc.sole_block())
+    return gemmi.read_structure(str(p))
+
+
+def _chain_heavy_atoms(chain: Any) -> list[Vec3]:
+    coords: list[Vec3] = []
+    for res in chain:
+        for atom in res:
+            if atom.element.name == "H":
+                continue
+            coords.append((float(atom.pos.x), float(atom.pos.y), float(atom.pos.z)))
+    return coords
+
+
+def _chain_ca_by_seqid(chain: Any) -> dict[int, Vec3]:
+    ca_map: dict[int, Vec3] = {}
+    for idx, res in enumerate(chain.get_polymer(), start=1):
+        ca = res.find_atom("CA", "*")
+        if ca is None:
+            continue
+        seq_num = int(res.seqid.num) if res.seqid.num is not None else idx
+        ca_map[seq_num] = (float(ca.pos.x), float(ca.pos.y), float(ca.pos.z))
+    return ca_map
+
+
+def compute_cofold_geometry_and_contacts(
+    structure_path: str | Path,
+    *,
+    cdr3_alpha_range: tuple[int, int] | None = None,
+    cdr3_beta_range: tuple[int, int] | None = None,
+    contact_cutoff: float = 4.5,
+) -> CofoldGeometryMetrics:
+    """Compute docking geometry and peptide-focused heavy-atom contacts from a 5-chain CIF/PDB."""
+    st = _read_gemmi_structure(structure_path)
+    model = st[0]
+    chains = {ch.name: ch for ch in model}
+    for req in (CHAIN_HLA_HEAVY, CHAIN_PEPTIDE, CHAIN_TCR_ALPHA, CHAIN_TCR_BETA):
+        if req not in chains:
+            raise ValueError(f"Structure {structure_path} is missing required chain {req!r}.")
+
+    a_ca = _chain_ca_by_seqid(chains[CHAIN_HLA_HEAVY])
+    c_ca_map = _chain_ca_by_seqid(chains[CHAIN_PEPTIDE])
+    d_ca_map = _chain_ca_by_seqid(chains[CHAIN_TCR_ALPHA])
+    e_ca_map = _chain_ca_by_seqid(chains[CHAIN_TCR_BETA])
+
+    alpha1_ca = [
+        p
+        for num, p in a_ca.items()
+        if HLA_ALPHA1_HELIX_RANGE[0] <= num <= HLA_ALPHA1_HELIX_RANGE[1]
+    ]
+    alpha2_ca = [
+        p
+        for num, p in a_ca.items()
+        if HLA_ALPHA2_HELIX_RANGE[0] <= num <= HLA_ALPHA2_HELIX_RANGE[1]
+    ]
+    pep_ca = [c_ca_map[k] for k in sorted(c_ca_map)]
+    va_ca = [d_ca_map[k] for k in sorted(d_ca_map)]
+    vb_ca = [e_ca_map[k] for k in sorted(e_ca_map)]
+
+    va_cdr_ca: list[Vec3] | None = None
+    vb_cdr_ca: list[Vec3] | None = None
+    if cdr3_alpha_range is not None:
+        s0, s1 = cdr3_alpha_range
+        va_cdr_ca = va_ca[s0:s1] or None
+    if cdr3_beta_range is not None:
+        s0, s1 = cdr3_beta_range
+        vb_cdr_ca = vb_ca[s0:s1] or None
+
+    crossing, incident, polarity = compute_docking_geometry_from_coords(
+        alpha1_ca,
+        alpha2_ca,
+        pep_ca,
+        va_ca,
+        vb_ca,
+        va_cdr_ca=va_cdr_ca,
+        vb_cdr_ca=vb_cdr_ca,
+    )
+
+    tcr_atoms = _chain_heavy_atoms(chains[CHAIN_TCR_ALPHA]) + _chain_heavy_atoms(
+        chains[CHAIN_TCR_BETA]
+    )
+    pep_atoms = _chain_heavy_atoms(chains[CHAIN_PEPTIDE])
+    mhc_atoms = _chain_heavy_atoms(chains[CHAIN_HLA_HEAVY])
+    if CHAIN_B2M in chains:
+        mhc_atoms.extend(_chain_heavy_atoms(chains[CHAIN_B2M]))
+
+    pep_c, mhc_c, tot_c, frac = compute_pep_contact_fraction_from_atoms(
+        tcr_atoms, pep_atoms, mhc_atoms, cutoff_angstrom=contact_cutoff
+    )
+    return CofoldGeometryMetrics(
+        crossing_angle_deg=crossing,
+        incident_angle_deg=incident,
+        canonical_polarity=polarity,
+        pep_contacts=pep_c,
+        mhc_contacts=mhc_c,
+        total_contacts=tot_c,
+        pep_contact_fraction=frac,
+    )
+
+
+def _kabsch_rmsd_after_groove_fit(
+    mobile_groove: Any,
+    ref_groove: Any,
+    mobile_pep: Any,
+    ref_pep: Any,
+) -> float:
+    """Superpose mobile onto ref using groove C-alpha atoms and return peptide RMSD (Angstrom)."""
+    import numpy as np  # type: ignore[import-not-found]
+
+    mob_mu = mobile_groove.mean(axis=0)
+    ref_mu = ref_groove.mean(axis=0)
+    p = mobile_groove - mob_mu
+    q = ref_groove - ref_mu
+    cov = p.T @ q
+    u, _, vt = np.linalg.svd(cov)
+    d = np.linalg.det(vt.T @ u.T)
+    diag = np.array([1.0, 1.0, 1.0 if d >= 0.0 else -1.0])
+    rot = (vt.T @ np.diag(diag)) @ u.T
+    pep_aligned = (mobile_pep - mob_mu) @ rot.T + ref_mu
+    diff = pep_aligned - ref_pep
+    return float(np.sqrt(np.mean(np.sum(diff * diff, axis=1))))
+
+
+def assign_induced_fit_conformer(
+    cofold_structure_path: str | Path,
+    target_spec: TargetDesignSpec,
+    targets_dir: str | Path,
+    *,
+    candidate_id: str = "",
+    eval_stage: str = "cofold_induced_fit",
+    include_wt: bool = False,
+    cofold_iptm: float | None = None,
+    cofold_cdr3_pep_ipae: float | None = None,
+    conformer_paths: Mapping[str, str | Path] | None = None,
+) -> tuple[str | None, float | None, list[AllConformerScoreRecord]]:
+    """Superpose a co-folded pMHC onto target conformers (groove res 1-180) and measure pep RMSD.
+
+    Returns `(nearest_conformer_id, nearest_pep_rmsd, all_conformer_score_records)`.
+    """
+    import numpy as np  # type: ignore[import-not-found]
+
+    t_dir = Path(targets_dir)
+    mob_st = _read_gemmi_structure(cofold_structure_path)
+    mob_model = mob_st[0]
+    mob_a = _chain_ca_by_seqid(mob_model[CHAIN_HLA_HEAVY])
+    mob_c = _chain_ca_by_seqid(mob_model[CHAIN_PEPTIDE])
+
+    conformers = (
+        target_spec.conformers if include_wt else target_spec.positive_eval_conformers
+    )
+    records: list[AllConformerScoreRecord] = []
+    nearest_id: str | None = None
+    nearest_rmsd: float | None = None
+
+    for conf in conformers:
+        if conformer_paths and conf.conformer_id in conformer_paths:
+            ref_path = Path(conformer_paths[conf.conformer_id])
+        else:
+            ref_path = t_dir / Path(conf.modal_path).name
+        if not ref_path.is_file():
+            continue
+
+        ref_st = _read_gemmi_structure(ref_path)
+        ref_model = ref_st[0]
+        ref_a = _chain_ca_by_seqid(ref_model[CHAIN_HLA_HEAVY])
+        ref_c = _chain_ca_by_seqid(ref_model[CHAIN_PEPTIDE])
+
+        common_groove = sorted(
+            r for r in set(mob_a) & set(ref_a) if 1 <= r <= HLA_GROOVE_MAX_RESIDUE
+        )
+        common_pep = sorted(set(mob_c) & set(ref_c))
+        if len(common_groove) < 10 or len(common_pep) < 5:
+            continue
+
+        rmsd = _kabsch_rmsd_after_groove_fit(
+            np.array([mob_a[r] for r in common_groove], dtype=float),
+            np.array([ref_a[r] for r in common_groove], dtype=float),
+            np.array([mob_c[r] for r in common_pep], dtype=float),
+            np.array([ref_c[r] for r in common_pep], dtype=float),
+        )
+        rmsd = round(rmsd, 4)
+
+        records.append(
+            AllConformerScoreRecord(
+                candidate_id=candidate_id,
+                target_id=target_spec.target_id,
+                eval_conformer_id=conf.conformer_id,
+                is_wt=conf.is_wt,
+                eval_stage=eval_stage,
+                cofold_iptm=cofold_iptm,
+                cofold_cdr3_pep_ipae=cofold_cdr3_pep_ipae,
+                cofold_pep_rmsd_to_conformer=rmsd,
+            )
+        )
+        if not conf.is_wt and (nearest_rmsd is None or rmsd < nearest_rmsd):
+            nearest_rmsd = rmsd
+            nearest_id = conf.conformer_id
+
+    return nearest_id, nearest_rmsd, records
+
+
+def evaluate_cofold_pair(
+    candidate: DesignedCandidateRecord,
+    target_metrics: Mapping[str, Any],
+    wt_metrics: Mapping[str, Any] | None = None,
+    *,
+    decoy_metrics: Sequence[Mapping[str, Any]] | None = None,
+    protenix_target_metrics: Mapping[str, Any] | None = None,
+    protenix_wt_metrics: Mapping[str, Any] | None = None,
+    gates: GeometryGates | None = None,
+    score_weights: Mapping[str, float] | None = None,
+) -> EvaluatedCandidateRecord:
+    """Combine Target, WT, optional decoy, and Protenix co-fold metrics into one record."""
+    target_iptm = _opt_float(target_metrics.get("iptm"))
+    target_ipae = _opt_float(target_metrics.get("cdr3_pep_ipae"))
+
+    wt_iptm = _opt_float(wt_metrics.get("iptm")) if wt_metrics else None
+    wt_ipae = _opt_float(wt_metrics.get("cdr3_pep_ipae")) if wt_metrics else None
+
+    delta_ipae = (
+        round(wt_ipae - target_ipae, 4)
+        if (wt_ipae is not None and target_ipae is not None)
+        else None
+    )
+    delta_iptm = (
+        round(target_iptm - wt_iptm, 4)
+        if (target_iptm is not None and wt_iptm is not None)
+        else None
+    )
+
+    decoy_iptms = [
+        v for dm in (decoy_metrics or []) if (v := _opt_float(dm.get("iptm"))) is not None
+    ]
+    decoy_max_iptm = max(decoy_iptms) if decoy_iptms else None
+
+    prot_iptm = (
+        _opt_float(protenix_target_metrics.get("iptm")) if protenix_target_metrics else None
+    )
+    prot_t_ipae = (
+        _opt_float(protenix_target_metrics.get("cdr3_pep_ipae"))
+        if protenix_target_metrics
+        else None
+    )
+    prot_w_ipae = (
+        _opt_float(protenix_wt_metrics.get("cdr3_pep_ipae")) if protenix_wt_metrics else None
+    )
+    prot_delta_ipae = (
+        round(prot_w_ipae - prot_t_ipae, 4)
+        if (prot_w_ipae is not None and prot_t_ipae is not None)
+        else None
+    )
+
+    rec = EvaluatedCandidateRecord(
+        candidate_id=candidate.candidate_id,
+        target_id=candidate.target_id,
+        Epitope=candidate.Epitope,
+        V_alpha=candidate.V_alpha,
+        V_beta=candidate.V_beta,
+        CDR3_alpha=candidate.CDR3_alpha,
+        CDR3_beta=candidate.CDR3_beta,
+        J_alpha=candidate.J_alpha,
+        J_beta=candidate.J_beta,
+        design_conformer_id=candidate.design_conformer_id,
+        scaffold_id=candidate.scaffold_id,
+        target_iptm=target_iptm,
+        target_cdr3_pep_ipae=target_ipae,
+        wt_iptm=wt_iptm,
+        wt_cdr3_pep_ipae=wt_ipae,
+        delta_ipae_wt_minus_target=delta_ipae,
+        delta_iptm_target_minus_wt=delta_iptm,
+        decoy_max_iptm=decoy_max_iptm,
+        crossing_angle_deg=_opt_float(target_metrics.get("crossing_angle_deg")),
+        incident_angle_deg=_opt_float(target_metrics.get("incident_angle_deg")),
+        canonical_polarity=bool(target_metrics.get("canonical_polarity", True)),
+        pep_contact_fraction=_opt_float(target_metrics.get("pep_contact_fraction")),
+        induced_fit_nearest_conformer=target_metrics.get("induced_fit_nearest_conformer"),
+        induced_fit_pep_rmsd=_opt_float(target_metrics.get("induced_fit_pep_rmsd")),
+        protenix_iptm=prot_iptm,
+        protenix_delta_ipae=prot_delta_ipae,
+        final_score=0.0,
+        Rank=None,
+    )
+    score = compute_final_score(rec, gates=gates, weights=score_weights)
+    return _replace_record(rec, final_score=score)
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    return float(val)
+
+
+def _replace_record(rec: EvaluatedCandidateRecord, **updates: Any) -> EvaluatedCandidateRecord:
+    data = {col: getattr(rec, col) for col in EVALUATED_CANDIDATE_COLUMNS}
+    data.update(updates)
+    return EvaluatedCandidateRecord(**data)
+
+
+# ---------------------------------------------------------------------------
+# 3. Composite scoring, negative filtering & diversified 200-slot portfolio
+# ---------------------------------------------------------------------------
+
+
+def passes_cofold_gates(
+    record: EvaluatedCandidateRecord,
+    gates: GeometryGates | None = None,
+    *,
+    require_wt_specificity: bool = True,
+) -> tuple[bool, list[str]]:
+    """Evaluate hard signaling-geometry, peptide-focus, and WT-specificity gates."""
+    g = gates or GeometryGates()
+    reasons: list[str] = []
+
+    if g.require_canonical_polarity and not record.canonical_polarity:
+        reasons.append("non_canonical_polarity")
+
+    if record.crossing_angle_deg is not None and not (
+        g.crossing_angle_min_deg <= record.crossing_angle_deg <= g.crossing_angle_max_deg
+    ):
+        reasons.append("crossing_angle_out_of_range")
+
+    if (
+        record.incident_angle_deg is not None
+        and record.incident_angle_deg > g.incident_angle_max_deg
+    ):
+        reasons.append("incident_angle_too_high")
+
+    if (
+        record.pep_contact_fraction is not None
+        and record.pep_contact_fraction < g.min_pep_contact_fraction
+    ):
+        reasons.append("low_pep_contact_fraction")
+
+    if require_wt_specificity:
+        if (
+            record.delta_ipae_wt_minus_target is not None
+            and record.delta_ipae_wt_minus_target <= 0.0
+        ):
+            reasons.append("wt_ipae_not_worse_than_target")
+        if (
+            record.target_iptm is not None
+            and record.wt_iptm is not None
+            and record.wt_iptm >= record.target_iptm
+        ):
+            reasons.append("wt_iptm_ge_target")
+
+    return len(reasons) == 0, reasons
+
+
+def _candidate_tier(record: EvaluatedCandidateRecord, gates: GeometryGates) -> int:
+    """Priority tier: 0 = clean specific hit, 1 = WT fallback (geom OK), 2 = geom/focus fallback."""
+    pass_all, _ = passes_cofold_gates(record, gates, require_wt_specificity=True)
+    if pass_all:
+        return 0
+    pass_geom, _ = passes_cofold_gates(record, gates, require_wt_specificity=False)
+    if pass_geom:
+        return 1
+    return 2
+
+
+def compute_final_score(
+    record: EvaluatedCandidateRecord,
+    *,
+    gates: GeometryGates | None = None,
+    weights: Mapping[str, float] | None = None,
+) -> float:
+    """Compute composite ranking score (higher is better) with monotonic gate-tier separation."""
+    g = gates or GeometryGates()
+    w = dict(DEFAULT_FINAL_SCORE_WEIGHTS)
+    if weights:
+        w.update(weights)
+
+    score = 0.0
+    if record.target_iptm is not None:
+        score += w["target_iptm"] * record.target_iptm
+    if record.target_cdr3_pep_ipae is not None:
+        inv_ipae = _clamp((20.0 - record.target_cdr3_pep_ipae) / 20.0, 0.0, 1.0)
+        score += w["target_ipae_inv"] * inv_ipae
+    if record.delta_ipae_wt_minus_target is not None:
+        score += w["delta_ipae"] * (_clamp(record.delta_ipae_wt_minus_target, -10.0, 10.0) / 5.0)
+    if record.delta_iptm_target_minus_wt is not None:
+        score += w["delta_iptm"] * _clamp(record.delta_iptm_target_minus_wt, -1.0, 1.0)
+    if record.decoy_max_iptm is not None:
+        score -= w["decoy_penalty"] * max(0.0, record.decoy_max_iptm - 0.5)
+    if record.pep_contact_fraction is not None:
+        score += w["pep_contact_fraction"] * _clamp(record.pep_contact_fraction, 0.0, 1.0)
+    if record.crossing_angle_deg is not None:
+        score -= w["crossing_angle_penalty"] * abs(
+            record.crossing_angle_deg - g.crossing_angle_ideal_deg
+        )
+    if record.protenix_iptm is not None:
+        score += w["protenix_iptm"] * record.protenix_iptm
+    if record.protenix_delta_ipae is not None:
+        score += w["protenix_delta_ipae"] * (
+            _clamp(record.protenix_delta_ipae, -10.0, 10.0) / 5.0
+        )
+
+    # Apply explicit tier offset so clean specific hits always outrank fallbacks.
+    tier = _candidate_tier(record, g)
+    if tier == 1:
+        score -= 100.0
+    elif tier == 2:
+        score -= 200.0
+    return round(score, 6)
+
+
+def _allocate_basin_quotas(total: int, portfolio_weights: Mapping[str, float]) -> dict[str, int]:
+    """Allocate integer slot quotas summing exactly to `total` via largest-remainder rounding."""
+    if total <= 0 or not portfolio_weights:
+        return {}
+    weight_sum = sum(max(0.0, float(v)) for v in portfolio_weights.values())
+    if weight_sum <= 0.0:
+        return {}
+    raw = {k: (max(0.0, float(v)) / weight_sum) * total for k, v in portfolio_weights.items()}
+    floored = {k: int(math.floor(val)) for k, val in raw.items()}
+    remainder = total - sum(floored.values())
+    order = sorted(raw.keys(), key=lambda k: (-(raw[k] - floored[k]), k))
+    for k in order[:remainder]:
+        floored[k] += 1
+    return floored
+
+
+def _record_basin(rec: EvaluatedCandidateRecord, weighted_basins: set[str]) -> str:
+    if rec.design_conformer_id in weighted_basins:
+        return rec.design_conformer_id
+    if rec.induced_fit_nearest_conformer in weighted_basins:
+        return rec.induced_fit_nearest_conformer
+    return rec.design_conformer_id or "other"
+
+
+def _tcr_design_key(rec: EvaluatedCandidateRecord) -> tuple[str, str, str, str, str, str]:
+    return (rec.V_alpha, rec.V_beta, rec.CDR3_alpha, rec.CDR3_beta, rec.J_alpha, rec.J_beta)
+
+
+def _select_portfolio_for_target(
+    pool: Sequence[EvaluatedCandidateRecord],
+    tspec: TargetDesignSpec,
+    gates: GeometryGates,
+    *,
+    target_cap: int,
+    guar_cap: int,
+    max_per_scaffold: int,
+    max_per_v_pair: int,
+) -> list[EvaluatedCandidateRecord]:
+    weighted_basins = set(tspec.portfolio_weights)
+    chosen: list[EvaluatedCandidateRecord] = []
+    chosen_ids: set[str] = set()
+    scaffold_counts: Counter[str] = Counter()
+    v_pair_counts: Counter[tuple[str, str]] = Counter()
+    basin_counts: Counter[str] = Counter()
+
+    def _try_pick(rec: EvaluatedCandidateRecord, *, enforce_caps: bool) -> bool:
+        if rec.candidate_id in chosen_ids:
+            return False
+        if enforce_caps:
+            if scaffold_counts[rec.scaffold_id] >= max_per_scaffold:
+                return False
+            if v_pair_counts[(rec.V_alpha, rec.V_beta)] >= max_per_v_pair:
+                return False
+        chosen.append(rec)
+        chosen_ids.add(rec.candidate_id)
+        scaffold_counts[rec.scaffold_id] += 1
+        v_pair_counts[(rec.V_alpha, rec.V_beta)] += 1
+        basin_counts[_record_basin(rec, weighted_basins)] += 1
+        return True
+
+    def _fill_stage(
+        tier_pool: Sequence[EvaluatedCandidateRecord],
+        stage_target: int,
+        enforce_caps: bool,
+    ) -> None:
+        if len(chosen) >= stage_target or not tier_pool:
+            return
+        quotas = _allocate_basin_quotas(stage_target, tspec.portfolio_weights)
+        # First satisfy positive-basin quotas with best candidates in this tier.
+        for basin, quota in quotas.items():
+            for rec in tier_pool:
+                if len(chosen) >= stage_target or basin_counts[basin] >= quota:
+                    break
+                if _record_basin(rec, weighted_basins) == basin:
+                    _try_pick(rec, enforce_caps=enforce_caps)
+        # Then fill remaining stage slots in this tier strictly by score order.
+        for rec in tier_pool:
+            if len(chosen) >= stage_target:
+                break
+            _try_pick(rec, enforce_caps=enforce_caps)
+
+    # Strictly prioritize Tier 0 (clean specific hits) over Tier 1 (WT fallback) over Tier 2.
+    for tier in (0, 1, 2):
+        tier_pool = [r for r in pool if _candidate_tier(r, gates) == tier]
+        if not tier_pool:
+            continue
+        _fill_stage(tier_pool, guar_cap, enforce_caps=True)
+        _fill_stage(tier_pool, guar_cap, enforce_caps=False)
+        _fill_stage(tier_pool, target_cap, enforce_caps=True)
+        _fill_stage(tier_pool, target_cap, enforce_caps=False)
+        if len(chosen) >= target_cap:
+            break
+
+    return [_replace_record(rec, Rank=rank) for rank, rec in enumerate(chosen, start=1)]
+
+
+def select_ranked_portfolio(
+    records: Sequence[EvaluatedCandidateRecord],
+    manifest: DesignManifest,
+    *,
+    max_per_target: int | None = None,
+    guaranteed_per_target: int | None = None,
+    max_per_scaffold: int = 8,
+    max_per_v_pair: int = 12,
+    recompute_scores: bool = True,
+    score_weights: Mapping[str, float] | None = None,
+    include_fallbacks: bool = True,
+) -> list[EvaluatedCandidateRecord]:
+    """Select, diversify, basin-balance, deduplicate, and rank up to 200 designs per target."""
+    target_cap = (
+        max_per_target
+        if max_per_target is not None
+        else manifest.budget_guardrails.target_submission_count_per_epitope
+    )
+    guar_cap = (
+        guaranteed_per_target
+        if guaranteed_per_target is not None
+        else manifest.budget_guardrails.guaranteed_tested_per_epitope
+    )
+    guar_cap = min(guar_cap, target_cap)
+    gates = manifest.geometry_gates
+
+    # Group by target and optionally recompute final_score consistently.
+    by_target: dict[str, list[EvaluatedCandidateRecord]] = {}
+    for rec in records:
+        scored = (
+            _replace_record(
+                rec,
+                final_score=compute_final_score(rec, gates=gates, weights=score_weights),
+            )
+            if recompute_scores
+            else rec
+        )
+        by_target.setdefault(scored.target_id, []).append(scored)
+
+    all_selected: list[EvaluatedCandidateRecord] = []
+
+    for tid in sorted(by_target):
+        tspec = manifest.targets[tid]
+        # 1. Deduplicate exact (V_alpha, V_beta, CDR3_alpha, CDR3_beta, J_alpha, J_beta) tuples.
+        best_by_key: dict[tuple[str, ...], EvaluatedCandidateRecord] = {}
+        for rec in by_target[tid]:
+            if not include_fallbacks and _candidate_tier(rec, gates) > 0:
+                continue
+            key = _tcr_design_key(rec)
+            prev = best_by_key.get(key)
+            if prev is None or (rec.final_score, -len(rec.candidate_id), rec.candidate_id) > (
+                prev.final_score,
+                -len(prev.candidate_id),
+                prev.candidate_id,
+            ):
+                best_by_key[key] = rec
+
+        pool = sorted(
+            best_by_key.values(),
+            key=lambda r: (_candidate_tier(r, gates), -r.final_score, r.candidate_id),
+        )
+        all_selected.extend(
+            _select_portfolio_for_target(
+                pool,
+                tspec,
+                gates,
+                target_cap=target_cap,
+                guar_cap=guar_cap,
+                max_per_scaffold=max_per_scaffold,
+                max_per_v_pair=max_per_v_pair,
+            )
+        )
+
+    return all_selected
+
+
+def export_validated_submission(
+    ranked_records: Sequence[EvaluatedCandidateRecord],
+    manifest: DesignManifest,
+    submission_csv_path: str | Path,
+    *,
+    evaluated_csv_path: str | Path | None = None,
+    all_conformer_scores: Iterable[AllConformerScoreRecord] | None = None,
+    all_conformer_csv_path: str | Path | None = None,
+    ref: CompetitionReference | None = None,
+    check_developability: bool = True,
+) -> tuple[Path, ValidationReport]:
+    """Write evaluated CSV (optional), build submission CSV for `team_slug`, and validate."""
+    reference = ref or load_reference()
+
+    if evaluated_csv_path is not None:
+        write_records_csv(ranked_records, evaluated_csv_path, EVALUATED_CANDIDATE_COLUMNS)
+
+    if all_conformer_scores is not None and all_conformer_csv_path is not None:
+        write_records_csv(
+            all_conformer_scores, all_conformer_csv_path, ALL_CONFORMER_SCORE_COLUMNS
+        )
+
+    submission_rows = build_submission_rows(
+        to_submission_candidates(ranked_records),
+        team_name=manifest.team_slug,
+        ref=reference,
+        auto_rank=False,
+    )
+    out_path = write_submission_csv(submission_rows, submission_csv_path)
+    report = validate_submission_csv(
+        out_path,
+        ref=reference,
+        expected_team=manifest.team_slug,
+        require_single_team=True,
+        check_developability=check_developability,
+    )
+    return out_path, report
+
+
+def score_completed_jobs(
+    jobs: Sequence[CofoldJobSpec],
+    candidates: Sequence[DesignedCandidateRecord],
+    results_dir: str | Path,
+    manifest: DesignManifest,
+    *,
+    targets_dir: str | Path | None = None,
+    contact_cutoff: float = 4.5,
+) -> tuple[list[EvaluatedCandidateRecord], list[AllConformerScoreRecord]]:
+    """Aggregate finished co-fold prediction directories into evaluated & all-conformer records."""
+    res_root = Path(results_dir)
+    t_root = Path(targets_dir) if targets_dir else Path(manifest.local_cache_dir) / "targets"
+    cand_by_id = {c.candidate_id: c for c in candidates}
+
+    job_metrics: dict[str, dict[str, Any]] = {}
+    all_conf_rows: list[AllConformerScoreRecord] = []
+
+    for job in jobs:
+        if job.candidate_id not in cand_by_id:
+            continue
+        job_out = res_root / job.engine / job.job_id
+        cif_candidates = sorted(job_out.glob("*_model_*.cif")) or sorted(
+            job_out.glob("*sample_0.cif")
+        )
+        if not cif_candidates:
+            continue
+        cif_path = cif_candidates[0]
+
+        # Confidence JSON (Boltz-2 confidence_*.json or Protenix *summary_confidence_*.json).
+        conf_data: dict[str, Any] = {}
+        conf_matches = sorted(job_out.glob("confidence_*.json")) or sorted(
+            job_out.glob("*summary_confidence_*.json")
+        )
+        if conf_matches:
+            conf_data = json.loads(conf_matches[0].read_text(encoding="utf-8"))
+
+        metrics: dict[str, Any] = {
+            "iptm": _opt_float(conf_data.get("iptm")),
+            "ranking_score": _opt_float(
+                conf_data.get("confidence_score", conf_data.get("ranking_score"))
+            ),
+        }
+
+        # PAE matrix (optional if unavailable).
+        pae_matches = sorted(job_out.glob("pae_*.npz")) or sorted(job_out.glob("*pae*.json"))
+        if pae_matches:
+            metrics.update(
+                extract_cdr3_pep_ipae(
+                    pae_matches[0],
+                    job.chain_lengths,
+                    job.cdr3_alpha_range,
+                    job.cdr3_beta_range,
+                )
+            )
+
+        # Docking geometry & peptide contact fraction on target complexes.
+        if job.condition == "target":
+            geom = compute_cofold_geometry_and_contacts(
+                cif_path,
+                cdr3_alpha_range=job.cdr3_alpha_range,
+                cdr3_beta_range=job.cdr3_beta_range,
+                contact_cutoff=contact_cutoff,
+            )
+            metrics.update(geom.to_dict())
+
+            tspec = manifest.targets[job.target_id]
+            nearest_id, nearest_rmsd, conf_rows = assign_induced_fit_conformer(
+                cif_path,
+                tspec,
+                t_root,
+                candidate_id=job.candidate_id,
+                eval_stage="cofold_induced_fit",
+                include_wt=False,
+                cofold_iptm=metrics.get("iptm"),
+                cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
+            )
+            metrics["induced_fit_nearest_conformer"] = nearest_id
+            metrics["induced_fit_pep_rmsd"] = nearest_rmsd
+            all_conf_rows.extend(conf_rows)
+
+        elif job.condition.startswith("template:") and job.conformer_id is not None:
+            all_conf_rows.append(
+                AllConformerScoreRecord(
+                    candidate_id=job.candidate_id,
+                    target_id=job.target_id,
+                    eval_conformer_id=job.conformer_id,
+                    is_wt=job.is_wt,
+                    eval_stage="cofold_template",
+                    cofold_iptm=metrics.get("iptm"),
+                    cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
+                )
+            )
+
+        job_metrics[job.job_id] = metrics
+
+    # Group metrics by candidate and pair primary Boltz-2 (xray preferred, else md) with Protenix.
+    evaluated: list[EvaluatedCandidateRecord] = []
+    for cand in candidates:
+        cid = cand.candidate_id
+        cand_jobs = [j for j in jobs if j.candidate_id == cid and j.job_id in job_metrics]
+        if not cand_jobs:
+            continue
+
+        primary_target: dict[str, Any] | None = None
+        primary_wt: dict[str, Any] | None = None
+        decoy_list: list[dict[str, Any]] = []
+        prot_target: dict[str, Any] | None = None
+        prot_wt: dict[str, Any] | None = None
+
+        for eng_pref in ("boltz2_xray", "boltz2_md"):
+            if primary_target is None:
+                for j in cand_jobs:
+                    if j.engine == eng_pref and j.condition == "target":
+                        primary_target = job_metrics[j.job_id]
+                        break
+            if primary_wt is None:
+                for j in cand_jobs:
+                    if j.engine == eng_pref and j.condition == "wt":
+                        primary_wt = job_metrics[j.job_id]
+                        break
+        for j in cand_jobs:
+            if j.engine in ("boltz2_xray", "boltz2_md") and j.condition.startswith("decoy:"):
+                decoy_list.append(job_metrics[j.job_id])
+            elif j.engine == "protenix" and j.condition == "target":
+                prot_target = job_metrics[j.job_id]
+            elif j.engine == "protenix" and j.condition == "wt":
+                prot_wt = job_metrics[j.job_id]
+
+        if primary_target is None and prot_target is not None:
+            primary_target = prot_target
+            primary_wt = prot_wt
+
+        if primary_target is None:
+            continue
+
+        evaluated.append(
+            evaluate_cofold_pair(
+                cand,
+                primary_target,
+                primary_wt,
+                decoy_metrics=decoy_list,
+                protenix_target_metrics=prot_target,
+                protenix_wt_metrics=prot_wt,
+                gates=manifest.geometry_gates,
+            )
+        )
+
+    return evaluated, all_conf_rows
