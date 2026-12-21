@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -52,6 +53,12 @@ STCRDAB_SUMMARY_URL = (
 RCSB_SEARCH_URL = "https://search.rcsb.org/rcsbsearch/v2/query"
 RCSB_CIF_URL_TEMPLATE = "https://files.rcsb.org/download/{pdb_id}.cif"
 RCSB_CIF_GZ_URL_TEMPLATE = "https://files.rcsb.org/download/{pdb_id}.cif.gz"
+DEFAULT_HLA_A0201_HEAVY_SEQ = (
+    "GSHSMRYFFTSVSRPGRGEPRFIAVGYVDDTQFVRFDSDAASQRMEPRAPWIEQEGPEYWDGETRKVKAHSQTHRVDL"
+    "GTLRGYYNQSEAGSHTVQRMYGCDVGSDWRFLRGYHQYAYDGKDYIALKEDLRSWTAADMAAQTTKHKWEAAHVAEQLR"
+    "AYLEGTCVEWLRRYLENGKETLQRTDAPKTHMTHHAVSDHEATLRCWALSFYPAEITLTWQRDGEDQTQDTELVETRPA"
+    "GDGTFQKWAAVVVPSGQEQRYTCHVQHEGLPKPLTLRWE"
+)
 
 AA3_TO_1: dict[str, str] = {
     "ALA": "A",
@@ -1105,8 +1112,9 @@ def _parse_stcrdab_table_text(
 
 def _query_rcsb_hla_a0201_tcr_pdb_ids(
     *,
+    hla_seq: str = DEFAULT_HLA_A0201_HEAVY_SEQ,
     max_resolution: float = 3.5,
-    max_hits: int = 200,
+    max_hits: int = 300,
     timeout_s: float = 30.0,
 ) -> list[str]:
     """Query RCSB Search API v2 for experimental human TCR-HLA-A*02:01 complexes."""
@@ -1120,13 +1128,34 @@ def _query_rcsb_hla_a0201_tcr_pdb_ids(
             "nodes": [
                 {
                     "type": "terminal",
-                    "service": "full_text",
-                    "parameters": {"value": '"HLA-A*02:01" OR "HLA-A2"'},
+                    "service": "sequence",
+                    "parameters": {
+                        "evalue_cutoff": 1e-5,
+                        "identity_cutoff": 0.95,
+                        "sequence_type": "protein",
+                        "value": hla_seq,
+                    },
                 },
                 {
-                    "type": "terminal",
-                    "service": "full_text",
-                    "parameters": {"value": '"T-cell receptor" OR "TCR"'},
+                    "type": "group",
+                    "logical_operator": "or",
+                    "nodes": [
+                        {
+                            "type": "terminal",
+                            "service": "full_text",
+                            "parameters": {"value": "T-cell receptor"},
+                        },
+                        {
+                            "type": "terminal",
+                            "service": "full_text",
+                            "parameters": {"value": "T cell receptor"},
+                        },
+                        {
+                            "type": "terminal",
+                            "service": "full_text",
+                            "parameters": {"value": "TCR"},
+                        },
+                    ],
                 },
                 {
                     "type": "terminal",
@@ -1163,7 +1192,10 @@ def _query_rcsb_hla_a0201_tcr_pdb_ids(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8").strip()
+            if not raw:
+                return []
+            result = json.loads(raw)
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         logger.warning("RCSB TCR-HLA-A*02:01 query failed: %s", exc)
         return []
@@ -1178,7 +1210,8 @@ def fetch_stcrdab_hla_a0201_metadata(
     peptide_length: int = 9,
     allow_network: bool = True,
     allow_rcsb_fallback: bool = True,
-    max_rcsb_hits: int = 200,
+    max_rcsb_hits: int = 300,
+    hla_seq: str = DEFAULT_HLA_A0201_HEAVY_SEQ,
     timeout_s: float = 30.0,
 ) -> list[StcrdabEntry]:
     """Load or fetch experimental human αβ TCR–HLA-A*02:01 9-mer complex metadata.
@@ -1246,6 +1279,7 @@ def fetch_stcrdab_hla_a0201_metadata(
         return []
 
     pdb_ids = _query_rcsb_hla_a0201_tcr_pdb_ids(
+        hla_seq=hla_seq,
         max_resolution=max_resolution,
         max_hits=max_rcsb_hits,
         timeout_s=timeout_s,
@@ -1306,8 +1340,8 @@ def download_pdb_cif(
     import urllib.request
 
     for url, is_gz in (
-        (RCSB_CIF_URL_TEMPLATE.format(pdb_id=pid_upper), False),
         (RCSB_CIF_GZ_URL_TEMPLATE.format(pdb_id=pid_upper), True),
+        (RCSB_CIF_URL_TEMPLATE.format(pdb_id=pid_upper), False),
     ):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "matchmakers-tcr/0.1"})
@@ -1384,6 +1418,8 @@ def _parse_mmcif_stdlib(text: str, name: str = "structure") -> StructureData:
             if raw.startswith(("loop_", "data_", "_")):
                 break
             i += 1
+            if idx_group == 0 and not raw.startswith("ATOM"):
+                continue
             tokens = shlex.split(raw) if ("'" in raw or '"' in raw) else raw.split()
             if len(tokens) < len(cols):
                 continue
@@ -2390,10 +2426,11 @@ def build_dock_atlas(
     targets: Sequence[str] | None = None,
     out_dir: Path | str | None = None,
     top_k_per_conformer: int = 15,
+    max_per_v_pair: int = 2,
     offline_pdb_dir: Path | str | None = None,
     offline_metadata: Path | str | None = None,
     max_resolution: float = 3.5,
-    max_templates: int = 120,
+    max_templates: int = 200,
     mhc_only_mode: Literal["remove_peptide", "poly_ala_p4_p8"] = "remove_peptide",
     allow_network: bool = True,
     ref: CompetitionReference | None = None,
@@ -2417,6 +2454,8 @@ def build_dock_atlas(
         max_resolution=max_resolution,
         peptide_length=9,
         allow_network=allow_network and not dry_run,
+        max_rcsb_hits=max(300, max_templates),
+        hla_seq=manifest.hla_a0201_heavy_seq,
     )
     if offline_pdb_dir is not None and not entries:
         off = Path(offline_pdb_dir)
@@ -2443,15 +2482,29 @@ def build_dock_atlas(
         )
         return []
 
-    # Pre-load template structures once across all targets/conformers.
-    loaded_templates: list[tuple[StcrdabEntry, StructureData, dict[str, str]]] = []
-    for entry in entries:
-        cif_path = download_pdb_cif(
-            entry.pdb_id,
-            pdb_cache_dir,
-            offline_dir=offline_pdb_dir,
-            allow_network=allow_network,
+    # Fetch mmCIFs in parallel (order-preserving) before parsing and scoring.
+    def _fetch_one(ent: StcrdabEntry) -> tuple[StcrdabEntry, Path | None]:
+        return (
+            ent,
+            download_pdb_cif(
+                ent.pdb_id,
+                pdb_cache_dir,
+                offline_dir=offline_pdb_dir,
+                allow_network=allow_network,
+            ),
         )
+
+    if len(entries) > 1 and allow_network:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            fetched = list(pool.map(_fetch_one, entries))
+    else:
+        fetched = [_fetch_one(e) for e in entries]
+
+    # Pre-load template structures and extract TCRAFT V/J/CDR3 info once across all conformers.
+    loaded_templates: list[
+        tuple[StcrdabEntry, StructureData, dict[str, str], dict[str, Any], dict[str, Any]]
+    ] = []
+    for entry, cif_path in fetched:
         if cif_path is None:
             continue
         try:
@@ -2459,7 +2512,25 @@ def build_dock_atlas(
             roles = identify_complex_chains(st, entry=entry, ref=reference)
             if not all(k in roles for k in ("mhc_chain", "alpha_chain", "beta_chain")):
                 continue
-            loaded_templates.append((entry, st, roles))
+            alpha_info = extract_tcr_cdr3_and_genes(
+                st.chain_sequence(roles["alpha_chain"]),
+                "alpha",
+                reference,
+                metadata_v=entry.v_alpha,
+                metadata_j=entry.j_alpha,
+                metadata_cdr3=entry.cdr3_alpha,
+            )
+            beta_info = extract_tcr_cdr3_and_genes(
+                st.chain_sequence(roles["beta_chain"]),
+                "beta",
+                reference,
+                metadata_v=entry.v_beta,
+                metadata_j=entry.j_beta,
+                metadata_cdr3=entry.cdr3_beta,
+            )
+            if alpha_info is None or beta_info is None:
+                continue
+            loaded_templates.append((entry, st, roles, alpha_info, beta_info))
         except Exception as exc:
             logger.debug("Skipping template %s: %s", entry.pdb_id, exc)
 
@@ -2484,27 +2555,18 @@ def build_dock_atlas(
             pos_st = read_structure(pos_path)
 
             # Score all candidates before writing final twin CIFs for top-K scaffolds.
-            scored: list[tuple[float, StcrdabEntry, StructureData, dict[str, str]]] = []
-            for entry, tpl_st, roles in loaded_templates:
+            scored: list[
+                tuple[
+                    float,
+                    StcrdabEntry,
+                    StructureData,
+                    dict[str, str],
+                    dict[str, Any],
+                    dict[str, Any],
+                ]
+            ] = []
+            for entry, tpl_st, roles, alpha_info, beta_info in loaded_templates:
                 try:
-                    alpha_info = extract_tcr_cdr3_and_genes(
-                        tpl_st.chain_sequence(roles["alpha_chain"]),
-                        "alpha",
-                        reference,
-                        metadata_v=entry.v_alpha,
-                        metadata_j=entry.j_alpha,
-                        metadata_cdr3=entry.cdr3_alpha,
-                    )
-                    beta_info = extract_tcr_cdr3_and_genes(
-                        tpl_st.chain_sequence(roles["beta_chain"]),
-                        "beta",
-                        reference,
-                        metadata_v=entry.v_beta,
-                        metadata_j=entry.j_beta,
-                        metadata_cdr3=entry.cdr3_beta,
-                    )
-                    if alpha_info is None or beta_info is None:
-                        continue
                     mob_pts, tgt_pts = _pair_groove_ca_coords(
                         tpl_st, roles["mhc_chain"], pos_st, CHAIN_HLA_HEAVY
                     )
@@ -2548,7 +2610,7 @@ def build_dock_atlas(
                         expression_prior=expr_prior,
                         gates=manifest.geometry_gates,
                     )
-                    scored.append((fit.germline_score, entry, tpl_st, roles))
+                    scored.append((fit.germline_score, entry, tpl_st, roles, alpha_info, beta_info))
                 except Exception as exc:
                     logger.debug(
                         "Template %s failed scoring on %s: %s",
@@ -2558,8 +2620,53 @@ def build_dock_atlas(
                     )
 
             scored.sort(key=lambda item: (-item[0], item[1].pdb_id))
-            selected = scored[:top_k_per_conformer]
-            for _, entry, tpl_st, roles in selected:
+            # Diversity-aware top-K: deduplicate redundant crystal structures of the same
+            # (V_alpha, V_beta, CDR3a_len, CDR3b_len) signature and cap per (V_alpha, V_beta) pair,
+            # then backfill if fewer than top_k_per_conformer unique scaffolds pass.
+            selected: list[
+                tuple[
+                    float,
+                    StcrdabEntry,
+                    StructureData,
+                    dict[str, str],
+                    dict[str, Any],
+                    dict[str, Any],
+                ]
+            ] = []
+            seen_sig: set[tuple[str, str, int, int]] = set()
+            v_pair_counts: dict[tuple[str, str], int] = {}
+            deferred: list[
+                tuple[
+                    float,
+                    StcrdabEntry,
+                    StructureData,
+                    dict[str, str],
+                    dict[str, Any],
+                    dict[str, Any],
+                ]
+            ] = []
+            for item in scored:
+                _, _, _, _, a_inf, b_inf = item
+                vp = (str(a_inf["v_gene"]), str(b_inf["v_gene"]))
+                sig = (vp[0], vp[1], len(str(a_inf["cdr3"])), len(str(b_inf["cdr3"])))
+                if sig in seen_sig:
+                    deferred.append(item)
+                    continue
+                if max_per_v_pair > 0 and v_pair_counts.get(vp, 0) >= max_per_v_pair:
+                    deferred.append(item)
+                    continue
+                selected.append(item)
+                seen_sig.add(sig)
+                v_pair_counts[vp] = v_pair_counts.get(vp, 0) + 1
+                if len(selected) >= top_k_per_conformer:
+                    break
+            if len(selected) < top_k_per_conformer:
+                for item in deferred:
+                    selected.append(item)
+                    if len(selected) >= top_k_per_conformer:
+                        break
+
+            for _, entry, tpl_st, roles, _, _ in selected:
                 scaffold_id = f"{tid}_{pos_conf.conformer_id}_{entry.pdb_id}"
                 built = build_docked_twins(
                     tpl_st,

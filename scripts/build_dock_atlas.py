@@ -73,8 +73,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-templates",
         type=int,
-        default=120,
-        help="Maximum number of candidate template PDBs to evaluate (default: 120).",
+        default=200,
+        help="Maximum number of candidate template PDBs to evaluate (default: 200).",
     )
     parser.add_argument(
         "--mhc-only-mode",
@@ -126,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest,
             targets=args.targets,
             cache_dir=args.out_dir,
+            include_eval_conformers=True,
             dry_run=args.dry_run,
         )
 
