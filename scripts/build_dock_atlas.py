@@ -53,6 +53,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of top-scoring scaffolds retained per positive conformer (default: 15).",
     )
     parser.add_argument(
+        "--max-per-v-alpha",
+        type=int,
+        default=3,
+        help=(
+            "Soft diversity cap per V_alpha family per conformer before backfill "
+            "(default: 3, preventing TRAV12-2 N-terminal bias)."
+        ),
+    )
+    parser.add_argument(
         "--offline-pdb-dir",
         type=Path,
         default=None,
@@ -135,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
         targets=args.targets,
         out_dir=args.out_dir,
         top_k_per_conformer=args.top_k_per_conformer,
+        max_per_v_alpha=args.max_per_v_alpha,
         offline_pdb_dir=args.offline_pdb_dir,
         offline_metadata=args.offline_metadata,
         max_resolution=args.max_resolution,

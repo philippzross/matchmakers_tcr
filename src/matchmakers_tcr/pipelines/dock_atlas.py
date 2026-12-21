@@ -360,6 +360,8 @@ class DockingGeometry:
     mhc_axis: tuple[float, float, float]
     tcr_axis: tuple[float, float, float]
     groove_normal: tuple[float, float, float]
+    tcr_com_x_A: float = 0.0
+    tcr_com_z_A: float = 24.0
 
 
 @dataclass(frozen=True)
@@ -2007,6 +2009,10 @@ def compute_docking_geometry(
     cos_inc = max(-1.0, min(1.0, _v_dot(tcr_long_axis, groove_normal)))
     incident_angle_deg = math.degrees(math.acos(cos_inc))
 
+    # TCR center-of-mass footprint along N->C groove axis (x) and above MHC floor (z).
+    tcr_com_x_A = _v_dot(_v_sub(tcr_com, groove_com), mhc_axis)
+    tcr_com_z_A = _v_dot(_v_sub(tcr_com, floor_com), groove_normal)
+
     return DockingGeometry(
         crossing_angle_deg=round(crossing_angle_deg, 3),
         incident_angle_deg=round(incident_angle_deg, 3),
@@ -2016,6 +2022,8 @@ def compute_docking_geometry(
         mhc_axis=mhc_axis,
         tcr_axis=tcr_axis,
         groove_normal=groove_normal,
+        tcr_com_x_A=round(tcr_com_x_A, 3),
+        tcr_com_z_A=round(tcr_com_z_A, 3),
     )
 
 
@@ -2024,13 +2032,25 @@ def passes_geometry_gates(
     incident_angle_deg: float,
     canonical_polarity: bool,
     gates: GeometryGates,
+    *,
+    tcr_com_x_A: float | None = None,
+    tcr_com_z_A: float | None = None,
 ) -> bool:
     """Return True if TCR-pMHC docking geometry satisfies all canonical signaling gates."""
     if gates.require_canonical_polarity and not canonical_polarity:
         return False
     if not (gates.crossing_angle_min_deg <= crossing_angle_deg <= gates.crossing_angle_max_deg):
         return False
-    return 0.0 <= incident_angle_deg <= gates.incident_angle_max_deg
+    if not (0.0 <= incident_angle_deg <= gates.incident_angle_max_deg):
+        return False
+    if tcr_com_x_A is not None and tcr_com_x_A < gates.tcr_com_x_min_A:
+        return False
+    return not (tcr_com_z_A is not None and tcr_com_z_A < gates.tcr_com_z_min_A)
+
+
+_HYDROPHOBIC_RESNAMES: frozenset[str] = frozenset(
+    {"ALA", "VAL", "LEU", "ILE", "MET", "PHE", "TRP", "PRO"}
+)
 
 
 def score_germline_fit(
@@ -2040,41 +2060,53 @@ def score_germline_fit(
     *,
     cdr3a_span: tuple[int, int] | None = None,
     cdr3b_span: tuple[int, int] | None = None,
-    crossing_angle_deg: float = 67.9,
+    crossing_angle_deg: float = 50.0,
     incident_angle_deg: float = 0.0,
     canonical_polarity: bool = True,
     expression_prior: float = 0.5,
     gates: GeometryGates | None = None,
     clash_cutoff: float = 2.5,
     contact_cutoff: float = 4.5,
+    tcr_com_x_A: float | None = None,
+    mhc_res: Sequence[ResidueData] | None = None,
 ) -> GermlineFitScore:
-    """Score germline CDR1/CDR2 (strictly excluding CDR3 loops) compatibility with target peptide.
+    """Score germline CDR1/CDR2 (strictly excluding CDR3 loops) compatibility with target pMHC.
 
     Heavy-atom distances are computed between all non-CDR3 residues of TCR Vα/Vβ
-    and all heavy atoms of the peptide (`Chain C`). Spans ``cdr3a_span`` and
-    ``cdr3b_span`` are 0-based inclusive residue indices into ``tcr_alpha_res``
-    and ``tcr_beta_res``.
+    and all heavy atoms of the peptide (`Chain C`), weighting central/C-terminal
+    peptide engagement (P4–P9) above N-terminal germline anchoring (P1–P3).
+    Per empirical 141-complex HLA-A2 signaling analysis:
+    - Crossing angle is treated as a binary permissive gate inside `[min, max]`
+      (no linear penalty toward 67.9 deg inside the canonical window).
+    - Central/C-terminal TCR footprints (`tcr_com_x_A` in `+2` to `+9 Å`) are
+      rewarded while N-terminal Self-TAA drift (`< +1.5 Å`) is penalized.
+    - When `mhc_res` is provided, excessive germline MHC α1-over-α2 bias,
+      HLA Arg65 clamping, and hydrophobic MHC packing are gently penalized.
     """
     gate_cfg = gates or GeometryGates()
     clash_sq = clash_cutoff * clash_cutoff
     contact_sq = contact_cutoff * contact_cutoff
 
-    pep_coords: list[Vec3] = [
-        atom.coords for res in peptide_res for atom in res.heavy_atoms()
+    pep_atoms_pos: list[tuple[Vec3, int]] = [
+        (atom.coords, pep_idx)
+        for pep_idx, res in enumerate(peptide_res, start=1)
+        for atom in res.heavy_atoms()
     ]
 
-    germline_coords: list[Vec3] = []
+    germline_atoms: list[tuple[Vec3, bool]] = []
     for chain_res, span in ((tcr_alpha_res, cdr3a_span), (tcr_beta_res, cdr3b_span)):
         for idx, res in enumerate(chain_res):
             if span is not None and span[0] <= idx <= span[1]:
                 continue
+            is_hyd = res.resname.upper() in _HYDROPHOBIC_RESNAMES
             for atom in res.heavy_atoms():
-                germline_coords.append(atom.coords)
+                germline_atoms.append((atom.coords, is_hyd))
 
     clashes = 0
-    contacts = 0
-    for gx, gy, gz in germline_coords:
-        for px, py, pz in pep_coords:
+    contacts_nterm = 0
+    contacts_cterm = 0
+    for (gx, gy, gz), _ in germline_atoms:
+        for (px, py, pz), pep_pos in pep_atoms_pos:
             dx = gx - px
             if abs(dx) > contact_cutoff:
                 continue
@@ -2086,22 +2118,111 @@ def score_germline_fit(
             if d2 < clash_sq:
                 clashes += 1
             elif d2 <= contact_sq:
-                contacts += 1
+                if pep_pos <= 3:
+                    contacts_nterm += 1
+                else:
+                    contacts_cterm += 1
 
-    angle_penalty = 0.05 * abs(crossing_angle_deg - gate_cfg.crossing_angle_ideal_deg)
-    incident_penalty = 0.08 * max(0.0, incident_angle_deg)
+    contacts = contacts_nterm + contacts_cterm
+
+    # Binary crossing-angle gate: 0 penalty anywhere inside the canonical [min, max] window.
+    if crossing_angle_deg < gate_cfg.crossing_angle_min_deg:
+        angle_penalty = 0.5 * (gate_cfg.crossing_angle_min_deg - crossing_angle_deg)
+    elif crossing_angle_deg > gate_cfg.crossing_angle_max_deg:
+        angle_penalty = 0.5 * (crossing_angle_deg - gate_cfg.crossing_angle_max_deg)
+    else:
+        angle_penalty = 0.0
+
+    incident_penalty = 0.06 * max(0.0, incident_angle_deg)
     polarity_penalty = 0.0 if canonical_polarity else 25.0
-    contact_bonus = 1.5 * math.log1p(contacts)
+    # Favor P4-P9 germline complementarity over N-terminal P1-P3 Self-TAA anchoring.
+    contact_bonus = 1.6 * math.log1p(contacts_cterm) + 0.4 * math.log1p(contacts_nterm)
     prior_bonus = 3.0 * expression_prior
     clash_penalty = 5.0 * clashes
+
+    # Empirical TCR CoM X footprint shaping (sweet spot +3 to +8 A; penalize < +1.5 A).
+    footprint_adj = 0.0
+    if tcr_com_x_A is not None:
+        if 3.0 <= tcr_com_x_A <= 8.0:
+            footprint_adj = 1.5
+        elif 1.5 <= tcr_com_x_A < 3.0:
+            footprint_adj = 1.5 * ((tcr_com_x_A - 1.5) / 1.5)
+        elif 8.0 < tcr_com_x_A <= 11.0:
+            footprint_adj = 1.5 * (1.0 - (tcr_com_x_A - 8.0) / 3.0)
+        elif tcr_com_x_A < 1.5:
+            footprint_adj = -0.5 * min(5.0, 1.5 - tcr_com_x_A)
+        else:
+            footprint_adj = -0.3 * min(5.0, tcr_com_x_A - 11.0)
+
+    # Optional germline-MHC anti-self-TAA / anti-hydrophobic-MHC penalty.
+    mhc_self_penalty = 0.0
+    if mhc_res and germline_atoms:
+        hla_surf = [
+            res
+            for res in mhc_res
+            if (res.seqid in HLA_ALPHA1_HELIX_RANGE) or (res.seqid in HLA_ALPHA2_HELIX_RANGE)
+        ]
+        if hla_surf:
+            mhc_pts = [atom.coords for res in hla_surf for atom in res.heavy_atoms()]
+            if mhc_pts:
+                minx = min(p[0] for p in mhc_pts) - contact_cutoff
+                maxx = max(p[0] for p in mhc_pts) + contact_cutoff
+                miny = min(p[1] for p in mhc_pts) - contact_cutoff
+                maxy = max(p[1] for p in mhc_pts) + contact_cutoff
+                minz = min(p[2] for p in mhc_pts) - contact_cutoff
+                maxz = max(p[2] for p in mhc_pts) + contact_cutoff
+                near_germ = [
+                    (gx, gy, gz, ghyd)
+                    for (gx, gy, gz), ghyd in germline_atoms
+                    if minx <= gx <= maxx and miny <= gy <= maxy and minz <= gz <= maxz
+                ]
+                a1_cts = 0
+                a2_cts = 0
+                r65_cts = 0
+                hydro_mhc_cts = 0
+                for res in hla_surf:
+                    is_a1 = res.seqid in HLA_ALPHA1_HELIX_RANGE
+                    is_a2 = res.seqid in HLA_ALPHA2_HELIX_RANGE
+                    is_r65 = res.seqid == 65
+                    is_hyd = res.resname.upper() in _HYDROPHOBIC_RESNAMES
+                    for atom in res.heavy_atoms():
+                        mx, my, mz = atom.coords
+                        for gx, gy, gz, ghyd in near_germ:
+                            dx = gx - mx
+                            if abs(dx) > contact_cutoff:
+                                continue
+                            dy = gy - my
+                            if abs(dy) > contact_cutoff:
+                                continue
+                            dz = gz - mz
+                            if dx * dx + dy * dy + dz * dz <= contact_sq:
+                                if is_a1:
+                                    a1_cts += 1
+                                if is_a2:
+                                    a2_cts += 1
+                                if is_r65:
+                                    r65_cts += 1
+                                if is_hyd and ghyd:
+                                    hydro_mhc_cts += 1
+                helix_tot = a1_cts + a2_cts
+                if helix_tot >= 10:
+                    a1_frac = a1_cts / helix_tot
+                    if a1_frac > 0.65:
+                        mhc_self_penalty += 2.0 * min(1.0, (a1_frac - 0.65) / 0.25)
+                if r65_cts > 35:
+                    mhc_self_penalty += 1.5 * min(1.5, (r65_cts - 35.0) / 35.0)
+                if hydro_mhc_cts > 35:
+                    mhc_self_penalty += 1.5 * min(1.5, (hydro_mhc_cts - 35.0) / 25.0)
 
     total = (
         contact_bonus
         + prior_bonus
+        + footprint_adj
         - angle_penalty
         - incident_penalty
         - clash_penalty
         - polarity_penalty
+        - mhc_self_penalty
     )
     return GermlineFitScore(
         germline_pep_clashes=clashes,
@@ -2305,6 +2426,8 @@ def build_docked_twins(
         canonical_polarity=geom.canonical_polarity,
         expression_prior=expr_prior,
         gates=gate_cfg,
+        tcr_com_x_A=geom.tcr_com_x_A,
+        mhc_res=target_chains.get(CHAIN_HLA_HEAVY, []),
     )
 
     docked_dir = Path(out_dir) / "docked" / target_id
@@ -2427,6 +2550,7 @@ def build_dock_atlas(
     out_dir: Path | str | None = None,
     top_k_per_conformer: int = 15,
     max_per_v_pair: int = 2,
+    max_per_v_alpha: int = 3,
     offline_pdb_dir: Path | str | None = None,
     offline_metadata: Path | str | None = None,
     max_resolution: float = 3.5,
@@ -2593,6 +2717,8 @@ def build_dock_atlas(
                         geom.incident_angle_deg,
                         geom.canonical_polarity,
                         manifest.geometry_gates,
+                        tcr_com_x_A=geom.tcr_com_x_A,
+                        tcr_com_z_A=geom.tcr_com_z_A,
                     ):
                         continue
                     expr_prior = score_v_pair_expression_prior(
@@ -2609,6 +2735,8 @@ def build_dock_atlas(
                         canonical_polarity=geom.canonical_polarity,
                         expression_prior=expr_prior,
                         gates=manifest.geometry_gates,
+                        tcr_com_x_A=geom.tcr_com_x_A,
+                        mhc_res=pos_st.chains.get(CHAIN_HLA_HEAVY, []),
                     )
                     scored.append((fit.germline_score, entry, tpl_st, roles, alpha_info, beta_info))
                 except Exception as exc:
@@ -2621,7 +2749,8 @@ def build_dock_atlas(
 
             scored.sort(key=lambda item: (-item[0], item[1].pdb_id))
             # Diversity-aware top-K: deduplicate redundant crystal structures of the same
-            # (V_alpha, V_beta, CDR3a_len, CDR3b_len) signature and cap per (V_alpha, V_beta) pair,
+            # (V_alpha, V_beta, CDR3a_len, CDR3b_len) signature, cap per (V_alpha, V_beta) pair,
+            # and cap per V_alpha family (preventing TRAV12-2 N-terminal Self-TAA bias),
             # then backfill if fewer than top_k_per_conformer unique scaffolds pass.
             selected: list[
                 tuple[
@@ -2635,6 +2764,7 @@ def build_dock_atlas(
             ] = []
             seen_sig: set[tuple[str, str, int, int]] = set()
             v_pair_counts: dict[tuple[str, str], int] = {}
+            v_alpha_counts: dict[str, int] = {}
             deferred: list[
                 tuple[
                     float,
@@ -2647,17 +2777,23 @@ def build_dock_atlas(
             ] = []
             for item in scored:
                 _, _, _, _, a_inf, b_inf = item
-                vp = (str(a_inf["v_gene"]), str(b_inf["v_gene"]))
-                sig = (vp[0], vp[1], len(str(a_inf["cdr3"])), len(str(b_inf["cdr3"])))
+                va = str(a_inf["v_gene"])
+                vb = str(b_inf["v_gene"])
+                vp = (va, vb)
+                sig = (va, vb, len(str(a_inf["cdr3"])), len(str(b_inf["cdr3"])))
                 if sig in seen_sig:
                     deferred.append(item)
                     continue
                 if max_per_v_pair > 0 and v_pair_counts.get(vp, 0) >= max_per_v_pair:
                     deferred.append(item)
                     continue
+                if max_per_v_alpha > 0 and v_alpha_counts.get(va, 0) >= max_per_v_alpha:
+                    deferred.append(item)
+                    continue
                 selected.append(item)
                 seen_sig.add(sig)
                 v_pair_counts[vp] = v_pair_counts.get(vp, 0) + 1
+                v_alpha_counts[va] = v_alpha_counts.get(va, 0) + 1
                 if len(selected) >= top_k_per_conformer:
                     break
             if len(selected) < top_k_per_conformer:

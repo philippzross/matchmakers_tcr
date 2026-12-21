@@ -111,6 +111,15 @@ EVALUATED_CANDIDATE_COLUMNS: tuple[str, ...] = (
     "incident_angle_deg",
     "canonical_polarity",
     "pep_contact_fraction",
+    "pep_contacts",
+    "pep_contacts_p4_p8",
+    "hydrophobic_mhc",
+    "contacts_hla_r65",
+    "mhc_alpha1_fraction",
+    "tcr_com_x_A",
+    "tcr_com_z_A",
+    "pep_hbonds",
+    "cdr3b_hydrophobic_frac",
     "induced_fit_nearest_conformer",
     "induced_fit_pep_rmsd",
     "protenix_iptm",
@@ -219,11 +228,13 @@ class GeometryGates:
     """Canonical TCR-pMHC signaling-geometry acceptance thresholds."""
 
     crossing_angle_min_deg: float = 25.0
-    crossing_angle_max_deg: float = 90.0
-    crossing_angle_ideal_deg: float = 67.9
-    incident_angle_max_deg: float = 35.0
+    crossing_angle_max_deg: float = 85.0
+    crossing_angle_ideal_deg: float = 50.0
+    incident_angle_max_deg: float = 25.0
     require_canonical_polarity: bool = True
-    min_pep_contact_fraction: float = 0.20
+    min_pep_contact_fraction: float = 0.25
+    tcr_com_x_min_A: float = -2.0
+    tcr_com_z_min_A: float = 15.0
 
 
 @dataclass(frozen=True)
@@ -332,11 +343,13 @@ def load_design_manifest(path: Path | str | None = None) -> DesignManifest:
         unrelated_decoys=decoys,
         geometry_gates=GeometryGates(
             crossing_angle_min_deg=float(g.get("crossing_angle_min_deg", 25.0)),
-            crossing_angle_max_deg=float(g.get("crossing_angle_max_deg", 90.0)),
-            crossing_angle_ideal_deg=float(g.get("crossing_angle_ideal_deg", 67.9)),
-            incident_angle_max_deg=float(g.get("incident_angle_max_deg", 35.0)),
+            crossing_angle_max_deg=float(g.get("crossing_angle_max_deg", 85.0)),
+            crossing_angle_ideal_deg=float(g.get("crossing_angle_ideal_deg", 50.0)),
+            incident_angle_max_deg=float(g.get("incident_angle_max_deg", 25.0)),
             require_canonical_polarity=bool(g.get("require_canonical_polarity", True)),
-            min_pep_contact_fraction=float(g.get("min_pep_contact_fraction", 0.20)),
+            min_pep_contact_fraction=float(g.get("min_pep_contact_fraction", 0.25)),
+            tcr_com_x_min_A=float(g.get("tcr_com_x_min_A", -2.0)),
+            tcr_com_z_min_A=float(g.get("tcr_com_z_min_A", 15.0)),
         ),
         contrastive_defaults=ContrastiveDefaults(
             lambda_wt=float(c.get("lambda_wt", 0.7)),
@@ -533,6 +546,15 @@ class EvaluatedCandidateRecord:
     incident_angle_deg: float | None = None
     canonical_polarity: bool = True
     pep_contact_fraction: float | None = None
+    pep_contacts: int | None = None
+    pep_contacts_p4_p8: int | None = None
+    hydrophobic_mhc: int | None = None
+    contacts_hla_r65: int | None = None
+    mhc_alpha1_fraction: float | None = None
+    tcr_com_x_A: float | None = None
+    tcr_com_z_A: float | None = None
+    pep_hbonds: int | None = None
+    cdr3b_hydrophobic_frac: float | None = None
     induced_fit_nearest_conformer: str | None = None
     induced_fit_pep_rmsd: float | None = None
     protenix_iptm: float | None = None
@@ -568,6 +590,15 @@ class EvaluatedCandidateRecord:
             incident_angle_deg=_parse_opt_float(row.get("incident_angle_deg")),
             canonical_polarity=_parse_bool(row.get("canonical_polarity", "true")),
             pep_contact_fraction=_parse_opt_float(row.get("pep_contact_fraction")),
+            pep_contacts=_parse_opt_int(row.get("pep_contacts")),
+            pep_contacts_p4_p8=_parse_opt_int(row.get("pep_contacts_p4_p8")),
+            hydrophobic_mhc=_parse_opt_int(row.get("hydrophobic_mhc")),
+            contacts_hla_r65=_parse_opt_int(row.get("contacts_hla_r65")),
+            mhc_alpha1_fraction=_parse_opt_float(row.get("mhc_alpha1_fraction")),
+            tcr_com_x_A=_parse_opt_float(row.get("tcr_com_x_A")),
+            tcr_com_z_A=_parse_opt_float(row.get("tcr_com_z_A")),
+            pep_hbonds=_parse_opt_int(row.get("pep_hbonds")),
+            cdr3b_hydrophobic_frac=_parse_opt_float(row.get("cdr3b_hydrophobic_frac")),
             induced_fit_nearest_conformer=_parse_opt_str(
                 row.get("induced_fit_nearest_conformer")
             ),

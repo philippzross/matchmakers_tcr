@@ -186,11 +186,13 @@
   ],
   "geometry_gates": {
     "crossing_angle_min_deg": 25.0,
-    "crossing_angle_max_deg": 90.0,
-    "crossing_angle_ideal_deg": 67.9,
-    "incident_angle_max_deg": 35.0,
+    "crossing_angle_max_deg": 85.0,
+    "crossing_angle_ideal_deg": 50.0,
+    "incident_angle_max_deg": 25.0,
     "require_canonical_polarity": true,
-    "min_pep_contact_fraction": 0.20
+    "min_pep_contact_fraction": 0.25,
+    "tcr_com_x_min_A": -2.0,
+    "tcr_com_z_min_A": 15.0
   },
   "contrastive_defaults": {
     "lambda_wt": 0.7,

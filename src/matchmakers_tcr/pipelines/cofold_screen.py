@@ -38,10 +38,19 @@ from matchmakers_tcr.reference import CompetitionReference, load_reference
 from matchmakers_tcr.submission import build_submission_rows, write_submission_csv
 from matchmakers_tcr.validation import ValidationReport, validate_submission_csv
 
-# Standard HLA-A*02:01 alpha1 / alpha2 helix residue numbers (1-indexed, canonical mature chain A).
-HLA_ALPHA1_HELIX_RANGE: tuple[int, int] = (50, 85)
-HLA_ALPHA2_HELIX_RANGE: tuple[int, int] = (138, 175)
+# Standard HLA-A*02:01 alpha1 / alpha2 helix and groove-floor residue numbers (1-indexed chain A).
+HLA_ALPHA1_HELIX_RANGE: tuple[int, int] = (50, 86)
+HLA_ALPHA2_HELIX_RANGE: tuple[int, int] = (138, 176)
+HLA_FLOOR_RESIDUES: frozenset[int] = frozenset(
+    (*range(3, 13), *range(20, 31), *range(93, 104), *range(111, 121))
+)
 HLA_GROOVE_MAX_RESIDUE: int = 180
+
+_HYDROPHOBIC_RESNAMES: frozenset[str] = frozenset(
+    {"ALA", "VAL", "LEU", "ILE", "MET", "PHE", "TRP", "PRO"}
+)
+_POLAR_HBOND_ELEMENTS: frozenset[str] = frozenset({"N", "O"})
+_CDR3_HYDROPHOBIC_AAS: frozenset[str] = frozenset("AVILMFW")
 
 # Supported co-folding engine identifiers.
 SUPPORTED_ENGINES: tuple[str, ...] = ("boltz2_xray", "boltz2_md", "protenix")
@@ -66,7 +75,17 @@ DEFAULT_FINAL_SCORE_WEIGHTS: dict[str, float] = {
     "delta_iptm": 2.0,
     "decoy_penalty": 2.0,
     "pep_contact_fraction": 1.5,
-    "crossing_angle_penalty": 0.01,
+    # Canonical crossing angle is a binary permissive gate inside [25, 85] deg (Regime B3b).
+    "crossing_angle_penalty": 0.0,
+    # Empirical 141-complex HLA-A2 signaling potency & Regime D self-reactivity de-risking terms.
+    "pep_contacts_bonus": 0.8,
+    "pep_p4_p8_bonus": 0.8,
+    "pep_hbonds_bonus": 0.4,
+    "hydrophobic_mhc_penalty": 1.2,
+    "hla_r65_penalty": 0.9,
+    "mhc_alpha1_bias_penalty": 0.6,
+    "tcr_com_x_bonus": 0.6,
+    "cdr3b_hydrophobic_penalty": 0.6,
     "protenix_iptm": 1.5,
     "protenix_delta_ipae": 1.5,
 }
@@ -184,7 +203,7 @@ class CofoldJobSpec:
 
 @dataclass(frozen=True)
 class CofoldGeometryMetrics:
-    """Canonical TCR-pMHC docking geometry and peptide-focused heavy-atom contact metrics."""
+    """Canonical TCR-pMHC docking geometry and empirical signaling/autoreactivity metrics."""
 
     crossing_angle_deg: float
     incident_angle_deg: float
@@ -193,6 +212,13 @@ class CofoldGeometryMetrics:
     mhc_contacts: int
     total_contacts: int
     pep_contact_fraction: float
+    pep_contacts_p4_p8: int = 0
+    hydrophobic_mhc: int = 0
+    contacts_hla_r65: int = 0
+    mhc_alpha1_fraction: float | None = None
+    tcr_com_x_A: float | None = None
+    tcr_com_z_A: float | None = None
+    pep_hbonds: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +229,13 @@ class CofoldGeometryMetrics:
             "mhc_contacts": self.mhc_contacts,
             "total_contacts": self.total_contacts,
             "pep_contact_fraction": self.pep_contact_fraction,
+            "pep_contacts_p4_p8": self.pep_contacts_p4_p8,
+            "hydrophobic_mhc": self.hydrophobic_mhc,
+            "contacts_hla_r65": self.contacts_hla_r65,
+            "mhc_alpha1_fraction": self.mhc_alpha1_fraction,
+            "tcr_com_x_A": self.tcr_com_x_A,
+            "tcr_com_z_A": self.tcr_com_z_A,
+            "pep_hbonds": self.pep_hbonds,
         }
 
 
@@ -1114,6 +1147,146 @@ def compute_pep_contact_fraction_from_atoms(
     return pep_contacts, mhc_contacts, total, round(frac, 4)
 
 
+def compute_tcr_com_footprint(
+    alpha1_ca: Sequence[Vec3],
+    alpha2_ca: Sequence[Vec3],
+    peptide_ca: Sequence[Vec3],
+    va_ca: Sequence[Vec3],
+    vb_ca: Sequence[Vec3],
+    *,
+    floor_ca: Sequence[Vec3] | None = None,
+) -> tuple[float, float]:
+    """Compute `(tcr_com_x_A, tcr_com_z_A)` in the canonical MHC groove frame.
+
+    - `+x` points N->C along the peptide groove axis (central/C-terminal agonists: `+3..+8 A`).
+    - `+z` points upward from the MHC beta-sheet floor through the alpha1/alpha2 helices
+      (canonical agonists: `+21..+27 A`; side-binding `6UZ1` falls below `+15 A` / negative).
+    """
+    a1_com = _v_mean(alpha1_ca)
+    a2_com = _v_mean(alpha2_ca)
+    groove_com = _v_scale(_v_add(a1_com, a2_com), 0.5)
+    u_mhc = _v_unit(_v_sub(peptide_ca[-1], peptide_ca[0]))
+    raw_cross = _v_sub(a1_com, a2_com)
+    v_cross = _v_unit(_v_sub(raw_cross, _v_scale(u_mhc, _v_dot(raw_cross, u_mhc))))
+    n_mhc = _v_unit(_v_cross(u_mhc, v_cross))
+
+    va_com = _v_mean(va_ca)
+    vb_com = _v_mean(vb_ca)
+    tcr_com = _v_scale(_v_add(va_com, vb_com), 0.5)
+
+    if floor_ca:
+        floor_com = _v_mean(floor_ca)
+        if _v_dot(n_mhc, _v_sub(groove_com, floor_com)) < 0.0:
+            n_mhc = _v_scale(n_mhc, -1.0)
+        z_ref = floor_com
+    else:
+        if _v_dot(n_mhc, _v_sub(tcr_com, groove_com)) < 0.0:
+            n_mhc = _v_scale(n_mhc, -1.0)
+        z_ref = groove_com
+
+    com_x = _v_dot(_v_sub(tcr_com, groove_com), u_mhc)
+    com_z = _v_dot(_v_sub(tcr_com, z_ref), n_mhc)
+    return round(com_x, 3), round(com_z, 3)
+
+
+def compute_empirical_interface_metrics(
+    tcr_atoms: Sequence[tuple[Vec3, str, str]],
+    pep_atoms: Sequence[tuple[Vec3, int, str]],
+    mhc_atoms: Sequence[tuple[Vec3, int, str, bool]],
+    *,
+    cutoff_angstrom: float = 4.5,
+    hbond_cutoff_angstrom: float = 3.5,
+) -> dict[str, Any]:
+    """Compute empirical HLA-A2 signaling and autoreactivity contact metrics in pure Python.
+
+    Inputs:
+    - `tcr_atoms`: `(coords, resname_upper, element_upper)` for TCR Vα/Vβ heavy atoms
+    - `pep_atoms`: `(coords, pep_pos_1based, element_upper)` for peptide heavy atoms
+    - `mhc_atoms`: `(coords, seqid, resname_upper, is_hla_heavy)` for MHC (HLA + optional B2M) atoms
+    """
+    cut = cutoff_angstrom
+    cut_sq = cut * cut
+    hb_cut_sq = hbond_cutoff_angstrom * hbond_cutoff_angstrom
+
+    pep_contacts = 0
+    pep_contacts_p4_p8 = 0
+    pep_hbonds = 0
+    for (tx, ty, tz), _tres, telem in tcr_atoms:
+        t_polar = telem in _POLAR_HBOND_ELEMENTS
+        for (px, py, pz), ppos, pelem in pep_atoms:
+            dx = tx - px
+            if dx > cut or dx < -cut:
+                continue
+            dy = ty - py
+            if dy > cut or dy < -cut:
+                continue
+            dz = tz - pz
+            d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= cut_sq:
+                pep_contacts += 1
+                if 4 <= ppos <= 8:
+                    pep_contacts_p4_p8 += 1
+                if d2 <= hb_cut_sq and t_polar and pelem in _POLAR_HBOND_ELEMENTS:
+                    pep_hbonds += 1
+
+    mhc_contacts = 0
+    hydrophobic_mhc = 0
+    contacts_hla_r65 = 0
+    a1_contacts = 0
+    a2_contacts = 0
+    if mhc_atoms and tcr_atoms:
+        minx = min(a[0][0] for a in mhc_atoms) - cut
+        maxx = max(a[0][0] for a in mhc_atoms) + cut
+        miny = min(a[0][1] for a in mhc_atoms) - cut
+        maxy = max(a[0][1] for a in mhc_atoms) + cut
+        minz = min(a[0][2] for a in mhc_atoms) - cut
+        maxz = max(a[0][2] for a in mhc_atoms) + cut
+        tcr_near = [
+            (tx, ty, tz, tres in _HYDROPHOBIC_RESNAMES)
+            for (tx, ty, tz), tres, _telem in tcr_atoms
+            if minx <= tx <= maxx and miny <= ty <= maxy and minz <= tz <= maxz
+        ]
+        for (mx, my, mz), mseq, mres, is_hla in mhc_atoms:
+            m_hyd = mres in _HYDROPHOBIC_RESNAMES
+            is_r65 = is_hla and mseq == 65
+            is_a1 = is_hla and HLA_ALPHA1_HELIX_RANGE[0] <= mseq <= HLA_ALPHA1_HELIX_RANGE[1]
+            is_a2 = is_hla and HLA_ALPHA2_HELIX_RANGE[0] <= mseq <= HLA_ALPHA2_HELIX_RANGE[1]
+            for tx, ty, tz, t_hyd in tcr_near:
+                dx = tx - mx
+                if dx > cut or dx < -cut:
+                    continue
+                dy = ty - my
+                if dy > cut or dy < -cut:
+                    continue
+                dz = tz - mz
+                if dx * dx + dy * dy + dz * dz <= cut_sq:
+                    mhc_contacts += 1
+                    if m_hyd and t_hyd:
+                        hydrophobic_mhc += 1
+                    if is_r65:
+                        contacts_hla_r65 += 1
+                    if is_a1:
+                        a1_contacts += 1
+                    if is_a2:
+                        a2_contacts += 1
+
+    total = pep_contacts + mhc_contacts
+    frac = round(pep_contacts / total, 4) if total > 0 else 0.0
+    helix_total = a1_contacts + a2_contacts
+    a1_frac = round(a1_contacts / helix_total, 4) if helix_total > 0 else None
+    return {
+        "pep_contacts": pep_contacts,
+        "mhc_contacts": mhc_contacts,
+        "total_contacts": total,
+        "pep_contact_fraction": frac,
+        "pep_contacts_p4_p8": pep_contacts_p4_p8,
+        "hydrophobic_mhc": hydrophobic_mhc,
+        "contacts_hla_r65": contacts_hla_r65,
+        "mhc_alpha1_fraction": a1_frac,
+        "pep_hbonds": pep_hbonds,
+    }
+
+
 def _read_gemmi_structure(struct_path: str | Path) -> Any:
     import gemmi  # type: ignore[import-not-found]
 
@@ -1134,6 +1307,32 @@ def _chain_heavy_atoms(chain: Any) -> list[Vec3]:
     return coords
 
 
+def _chain_annotated_heavy_atoms(
+    chain: Any,
+    *,
+    is_hla_heavy: bool = False,
+) -> list[tuple[Vec3, int, str, str, bool]]:
+    """Return `(coords, seqid_or_idx, resname_upper, element_upper, is_hla_heavy)` for a chain."""
+    atoms: list[tuple[Vec3, int, str, str, bool]] = []
+    for idx, res in enumerate(chain.get_polymer(), start=1):
+        seq_num = int(res.seqid.num) if res.seqid.num is not None else idx
+        resname = str(res.name).strip().upper()
+        for atom in res:
+            elem = str(atom.element.name).strip().upper()
+            if elem == "H":
+                continue
+            atoms.append(
+                (
+                    (float(atom.pos.x), float(atom.pos.y), float(atom.pos.z)),
+                    seq_num,
+                    resname,
+                    elem,
+                    is_hla_heavy,
+                )
+            )
+    return atoms
+
+
 def _chain_ca_by_seqid(chain: Any) -> dict[int, Vec3]:
     ca_map: dict[int, Vec3] = {}
     for idx, res in enumerate(chain.get_polymer(), start=1):
@@ -1152,7 +1351,7 @@ def compute_cofold_geometry_and_contacts(
     cdr3_beta_range: tuple[int, int] | None = None,
     contact_cutoff: float = 4.5,
 ) -> CofoldGeometryMetrics:
-    """Compute docking geometry and peptide-focused heavy-atom contacts from a 5-chain CIF/PDB."""
+    """Compute docking geometry and empirical signaling/self-reactivity contacts from a CIF."""
     st = _read_gemmi_structure(structure_path)
     model = st[0]
     chains = {ch.name: ch for ch in model}
@@ -1175,6 +1374,7 @@ def compute_cofold_geometry_and_contacts(
         for num, p in a_ca.items()
         if HLA_ALPHA2_HELIX_RANGE[0] <= num <= HLA_ALPHA2_HELIX_RANGE[1]
     ]
+    floor_ca = [p for num, p in a_ca.items() if num in HLA_FLOOR_RESIDUES]
     pep_ca = [c_ca_map[k] for k in sorted(c_ca_map)]
     va_ca = [d_ca_map[k] for k in sorted(d_ca_map)]
     vb_ca = [e_ca_map[k] for k in sorted(e_ca_map)]
@@ -1197,26 +1397,56 @@ def compute_cofold_geometry_and_contacts(
         va_cdr_ca=va_cdr_ca,
         vb_cdr_ca=vb_cdr_ca,
     )
+    com_x, com_z = compute_tcr_com_footprint(
+        alpha1_ca,
+        alpha2_ca,
+        pep_ca,
+        va_ca,
+        vb_ca,
+        floor_ca=floor_ca or None,
+    )
 
-    tcr_atoms = _chain_heavy_atoms(chains[CHAIN_TCR_ALPHA]) + _chain_heavy_atoms(
+    tcr_ann = _chain_annotated_heavy_atoms(chains[CHAIN_TCR_ALPHA]) + _chain_annotated_heavy_atoms(
         chains[CHAIN_TCR_BETA]
     )
-    pep_atoms = _chain_heavy_atoms(chains[CHAIN_PEPTIDE])
-    mhc_atoms = _chain_heavy_atoms(chains[CHAIN_HLA_HEAVY])
-    if CHAIN_B2M in chains:
-        mhc_atoms.extend(_chain_heavy_atoms(chains[CHAIN_B2M]))
+    tcr_atoms = [(coords, resname, elem) for coords, _seq, resname, elem, _is_h in tcr_ann]
 
-    pep_c, mhc_c, tot_c, frac = compute_pep_contact_fraction_from_atoms(
-        tcr_atoms, pep_atoms, mhc_atoms, cutoff_angstrom=contact_cutoff
+    # Index peptide positions 1..N in polymer order so P4..P8 stays exact across seqid offsets.
+    pep_atoms: list[tuple[Vec3, int, str]] = []
+    for pep_pos, res in enumerate(chains[CHAIN_PEPTIDE].get_polymer(), start=1):
+        for atom in res:
+            elem = str(atom.element.name).strip().upper()
+            if elem == "H":
+                continue
+            coords = (float(atom.pos.x), float(atom.pos.y), float(atom.pos.z))
+            pep_atoms.append((coords, pep_pos, elem))
+
+    mhc_ann = _chain_annotated_heavy_atoms(chains[CHAIN_HLA_HEAVY], is_hla_heavy=True)
+    if CHAIN_B2M in chains:
+        mhc_ann.extend(_chain_annotated_heavy_atoms(chains[CHAIN_B2M], is_hla_heavy=False))
+    mhc_atoms = [(coords, seq, resname, is_h) for coords, seq, resname, _elem, is_h in mhc_ann]
+
+    iface = compute_empirical_interface_metrics(
+        tcr_atoms,
+        pep_atoms,
+        mhc_atoms,
+        cutoff_angstrom=contact_cutoff,
     )
     return CofoldGeometryMetrics(
         crossing_angle_deg=crossing,
         incident_angle_deg=incident,
         canonical_polarity=polarity,
-        pep_contacts=pep_c,
-        mhc_contacts=mhc_c,
-        total_contacts=tot_c,
-        pep_contact_fraction=frac,
+        pep_contacts=iface["pep_contacts"],
+        mhc_contacts=iface["mhc_contacts"],
+        total_contacts=iface["total_contacts"],
+        pep_contact_fraction=iface["pep_contact_fraction"],
+        pep_contacts_p4_p8=iface["pep_contacts_p4_p8"],
+        hydrophobic_mhc=iface["hydrophobic_mhc"],
+        contacts_hla_r65=iface["contacts_hla_r65"],
+        mhc_alpha1_fraction=iface["mhc_alpha1_fraction"],
+        tcr_com_x_A=com_x,
+        tcr_com_z_A=com_z,
+        pep_hbonds=iface["pep_hbonds"],
     )
 
 
@@ -1374,6 +1604,10 @@ def evaluate_cofold_pair(
         else None
     )
 
+    cdr3b_hyd = _opt_float(target_metrics.get("cdr3b_hydrophobic_frac"))
+    if cdr3b_hyd is None and candidate.CDR3_beta:
+        cdr3b_hyd = _cdr3_hydrophobic_frac(candidate.CDR3_beta)
+
     rec = EvaluatedCandidateRecord(
         candidate_id=candidate.candidate_id,
         target_id=candidate.target_id,
@@ -1397,6 +1631,15 @@ def evaluate_cofold_pair(
         incident_angle_deg=_opt_float(target_metrics.get("incident_angle_deg")),
         canonical_polarity=bool(target_metrics.get("canonical_polarity", True)),
         pep_contact_fraction=_opt_float(target_metrics.get("pep_contact_fraction")),
+        pep_contacts=_opt_int(target_metrics.get("pep_contacts")),
+        pep_contacts_p4_p8=_opt_int(target_metrics.get("pep_contacts_p4_p8")),
+        hydrophobic_mhc=_opt_int(target_metrics.get("hydrophobic_mhc")),
+        contacts_hla_r65=_opt_int(target_metrics.get("contacts_hla_r65")),
+        mhc_alpha1_fraction=_opt_float(target_metrics.get("mhc_alpha1_fraction")),
+        tcr_com_x_A=_opt_float(target_metrics.get("tcr_com_x_A")),
+        tcr_com_z_A=_opt_float(target_metrics.get("tcr_com_z_A")),
+        pep_hbonds=_opt_int(target_metrics.get("pep_hbonds")),
+        cdr3b_hydrophobic_frac=cdr3b_hyd,
         induced_fit_nearest_conformer=target_metrics.get("induced_fit_nearest_conformer"),
         induced_fit_pep_rmsd=_opt_float(target_metrics.get("induced_fit_pep_rmsd")),
         protenix_iptm=prot_iptm,
@@ -1412,6 +1655,20 @@ def _opt_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
     return float(val)
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    return int(val)
+
+
+def _cdr3_hydrophobic_frac(cdr3: str) -> float:
+    clean = cdr3.strip().upper()
+    inner = clean[1:-1] if len(clean) >= 3 else clean
+    if not inner:
+        return 0.0
+    return round(sum(1 for aa in inner if aa in _CDR3_HYDROPHOBIC_AAS) / len(inner), 4)
 
 
 def _replace_record(rec: EvaluatedCandidateRecord, **updates: Any) -> EvaluatedCandidateRecord:
@@ -1454,6 +1711,12 @@ def passes_cofold_gates(
         and record.pep_contact_fraction < g.min_pep_contact_fraction
     ):
         reasons.append("low_pep_contact_fraction")
+
+    if record.tcr_com_x_A is not None and record.tcr_com_x_A < g.tcr_com_x_min_A:
+        reasons.append("tcr_com_x_too_nterm")
+
+    if record.tcr_com_z_A is not None and record.tcr_com_z_A < g.tcr_com_z_min_A:
+        reasons.append("tcr_com_z_side_binding")
 
     if require_wt_specificity:
         if (
@@ -1508,10 +1771,43 @@ def compute_final_score(
         score -= w["decoy_penalty"] * max(0.0, record.decoy_max_iptm - 0.5)
     if record.pep_contact_fraction is not None:
         score += w["pep_contact_fraction"] * _clamp(record.pep_contact_fraction, 0.0, 1.0)
-    if record.crossing_angle_deg is not None:
+    if record.crossing_angle_deg is not None and w["crossing_angle_penalty"] != 0.0:
         score -= w["crossing_angle_penalty"] * abs(
             record.crossing_angle_deg - g.crossing_angle_ideal_deg
         )
+
+    # Empirical signaling potency & Regime D self-reactivity de-risking terms.
+    if record.pep_contacts is not None:
+        score += w["pep_contacts_bonus"] * _clamp(record.pep_contacts / 120.0, 0.0, 1.25)
+    if record.pep_contacts_p4_p8 is not None:
+        score += w["pep_p4_p8_bonus"] * _clamp(record.pep_contacts_p4_p8 / 80.0, 0.0, 1.25)
+    if record.pep_hbonds is not None:
+        score += w["pep_hbonds_bonus"] * _clamp(record.pep_hbonds / 7.0, 0.0, 1.25)
+    if record.hydrophobic_mhc is not None:
+        score -= w["hydrophobic_mhc_penalty"] * _clamp(
+            (record.hydrophobic_mhc - 25.0) / 25.0, 0.0, 2.0
+        )
+    if record.contacts_hla_r65 is not None:
+        score -= w["hla_r65_penalty"] * _clamp((record.contacts_hla_r65 - 25.0) / 25.0, 0.0, 2.0)
+    if record.mhc_alpha1_fraction is not None:
+        score -= w["mhc_alpha1_bias_penalty"] * _clamp(
+            (record.mhc_alpha1_fraction - 0.62) / 0.20, 0.0, 1.5
+        )
+    if record.tcr_com_x_A is not None:
+        cx = record.tcr_com_x_A
+        if 3.0 <= cx <= 8.0:
+            score += w["tcr_com_x_bonus"]
+        elif 1.5 <= cx < 3.0:
+            score += w["tcr_com_x_bonus"] * ((cx - 1.5) / 1.5)
+        elif 8.0 < cx <= 11.0:
+            score += w["tcr_com_x_bonus"] * (1.0 - (cx - 8.0) / 3.0)
+        elif cx < 1.5:
+            score -= w["tcr_com_x_bonus"] * _clamp((1.5 - cx) / 4.0, 0.0, 1.5)
+    if record.cdr3b_hydrophobic_frac is not None:
+        score -= w["cdr3b_hydrophobic_penalty"] * _clamp(
+            (record.cdr3b_hydrophobic_frac - 0.42) / 0.15, 0.0, 1.5
+        )
+
     if record.protenix_iptm is not None:
         score += w["protenix_iptm"] * record.protenix_iptm
     if record.protenix_delta_ipae is not None:

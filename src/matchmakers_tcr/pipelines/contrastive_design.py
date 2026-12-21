@@ -446,6 +446,27 @@ def compute_contrastive_logits(
 # ---------------------------------------------------------------------------
 
 
+_CDR3_HYDROPHOBIC_AAS: frozenset[str] = frozenset("AVILMFW")
+_CDR3_GLY_PRO_AAS: frozenset[str] = frozenset("GP")
+_CDR3_FUNCTIONAL_CONTACT_AAS: frozenset[str] = frozenset("DEHKNQRSTYWF")
+
+
+def compute_cdr3_hydrophobic_fraction(cdr3: str) -> float:
+    """Return nonpolar hydrophobic fraction (`A,V,I,L,M,F,W`) of the CDR3 interior."""
+    inner = cdr3.strip().upper()[1:-1] if len(cdr3.strip()) >= 3 else cdr3.strip().upper()
+    if not inner:
+        return 0.0
+    return round(sum(1 for aa in inner if aa in _CDR3_HYDROPHOBIC_AAS) / len(inner), 4)
+
+
+def compute_cdr3_gly_pro_fraction(cdr3: str) -> float:
+    """Return Gly/Pro fraction of the CDR3 interior (excluding conserved V/J anchors)."""
+    inner = cdr3.strip().upper()[1:-1] if len(cdr3.strip()) >= 3 else cdr3.strip().upper()
+    if not inner:
+        return 0.0
+    return round(sum(1 for aa in inner if aa in _CDR3_GLY_PRO_AAS) / len(inner), 4)
+
+
 @dataclass(frozen=True)
 class DevelopabilityCheck:
     """Result of checking a single CDR3 sequence against TCRAFT and developability rules."""
@@ -457,6 +478,10 @@ class DevelopabilityCheck:
     has_homopolymer: bool
     warnings: tuple[str, ...]
     errors: tuple[str, ...]
+    hydrophobic_frac: float = 0.0
+    gly_pro_frac: float = 0.0
+    has_high_hydrophobicity: bool = False
+    is_poly_gly_pro_depleted: bool = False
 
     @property
     def warnings_count(self) -> int:
@@ -481,8 +506,19 @@ def filter_developability_and_tcraft(
     disallow_internal_cys: bool = True,
     disallow_nglyc: bool = True,
     disallow_homopolymer: bool = True,
+    max_cdr3b_hydrophobic_frac: float | None = 0.45,
+    max_cdr3b_gly_pro_frac: float | None = 0.55,
+    min_cdr3b_functional_residues: int = 2,
 ) -> DevelopabilityCheck:
-    """Validate one CDR3 against TCRAFT length/anchor rules and developability filters."""
+    """Validate one CDR3 against TCRAFT length/anchor rules and empirical developability filters.
+
+    For `chain == "beta"`, applies two empirically grounded HLA-A*02:01 guards:
+    - `HIGH_CDR3B_HYDROPHOBICITY`: nonpolar hydrophobic interior fraction > 0.45
+      (enriched in Self-TAA / self-reactive TCRs, Cliff's delta = +0.48, q = 4e-4).
+    - `POLY_GLY_PRO_DEPLETED`: Gly/Pro interior fraction > 0.55 or fewer than 2
+      polar/charged/aromatic contact residues (rejecting 9ZEP/9ZER/9ZES-style
+      non-signaling poly-Gly germline clamps).
+    """
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -511,12 +547,36 @@ def filter_developability_and_tcraft(
     has_nglyc = bool(NGLYC_PATTERN.search(cdr3))
     has_homopolymer = bool(HOMOPOLYMER_PATTERN.search(cdr3))
 
+    hydro_frac = compute_cdr3_hydrophobic_fraction(cdr3)
+    gp_frac = compute_cdr3_gly_pro_fraction(cdr3)
+    inner = cdr3.strip().upper()[1:-1] if len(cdr3.strip()) >= 3 else cdr3.strip().upper()
+    n_functional = sum(1 for aa in inner if aa in _CDR3_FUNCTIONAL_CONTACT_AAS)
+
+    has_high_hydro = (
+        chain == "beta"
+        and max_cdr3b_hydrophobic_frac is not None
+        and len(inner) >= 4
+        and hydro_frac > max_cdr3b_hydrophobic_frac
+    )
+    is_poly_gp_depleted = (
+        chain == "beta"
+        and len(inner) >= 6
+        and (
+            (max_cdr3b_gly_pro_frac is not None and gp_frac > max_cdr3b_gly_pro_frac)
+            or (min_cdr3b_functional_residues > 0 and n_functional < min_cdr3b_functional_residues)
+        )
+    )
+
     if has_internal_cys and disallow_internal_cys:
         warnings.append("INTERNAL_CYSTEINE")
     if has_nglyc and disallow_nglyc:
         warnings.append("N_GLYCOSYLATION_MOTIF")
     if has_homopolymer and disallow_homopolymer:
         warnings.append("HOMOPOLYMER_RUN")
+    if has_high_hydro:
+        warnings.append("HIGH_CDR3B_HYDROPHOBICITY")
+    if is_poly_gp_depleted:
+        warnings.append("POLY_GLY_PRO_DEPLETED")
 
     return DevelopabilityCheck(
         cdr3=cdr3,
@@ -526,6 +586,10 @@ def filter_developability_and_tcraft(
         has_homopolymer=has_homopolymer,
         warnings=tuple(warnings),
         errors=tuple(errors),
+        hydrophobic_frac=hydro_frac,
+        gly_pro_frac=gp_frac,
+        has_high_hydrophobicity=has_high_hydro,
+        is_poly_gly_pro_depleted=is_poly_gp_depleted,
     )
 
 
@@ -1735,6 +1799,8 @@ class ContrastiveDesignConfig:
     disallow_internal_cys: bool = True
     disallow_nglyc: bool = True
     disallow_homopolymer: bool = True
+    max_cdr3b_hydrophobic_frac: float | None = 0.45
+    max_cdr3b_gly_pro_frac: float | None = 0.55
     score_all_conformers: bool = False
     max_candidates_per_target: int | None = None
     max_per_scaffold: int | None = 5
@@ -2090,6 +2156,8 @@ def run_contrastive_design_pipeline(
                 disallow_internal_cys=True,
                 disallow_nglyc=True,
                 disallow_homopolymer=True,
+                max_cdr3b_hydrophobic_frac=cfg.max_cdr3b_hydrophobic_frac,
+                max_cdr3b_gly_pro_frac=cfg.max_cdr3b_gly_pro_frac,
             )
             dev_warnings = chk_a.warnings_count + chk_b.warnings_count
 

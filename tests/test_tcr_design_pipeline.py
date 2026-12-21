@@ -1932,4 +1932,300 @@ def test_stage2_zero_proxy_weights_and_basin_stratification(tmp_path: Path) -> N
     assert math.isclose(anchored[good_idx], -1.5 + 1.5 * 1.0 + 0.5 * 1.0, abs_tol=1e-9)
 
 
+def test_empirical_stage1_binary_angle_gate_footprint_and_mhc_scoring() -> None:
+    from matchmakers_tcr.pipelines.dock_atlas import (
+        compute_docking_geometry,
+        passes_geometry_gates,
+        score_germline_fit,
+    )
+
+    manifest = load_design_manifest()
+    gates = manifest.geometry_gates
+    assert gates.crossing_angle_min_deg == 25.0
+    assert gates.crossing_angle_max_deg == 85.0
+    assert gates.incident_angle_max_deg == 25.0
+    assert gates.min_pep_contact_fraction == 0.25
+    assert gates.tcr_com_x_min_A == -2.0
+    assert gates.tcr_com_z_min_A == 15.0
+
+    # Empirical binary crossing/tilt/CoM gates
+    assert passes_geometry_gates(40.0, 12.0, True, gates, tcr_com_x_A=5.0, tcr_com_z_A=24.0)
+    assert not passes_geometry_gates(87.0, 12.0, True, gates, tcr_com_x_A=5.0, tcr_com_z_A=24.0)
+    assert not passes_geometry_gates(50.0, 28.0, True, gates, tcr_com_x_A=5.0, tcr_com_z_A=24.0)
+    assert not passes_geometry_gates(50.0, 12.0, True, gates, tcr_com_x_A=-4.0, tcr_com_z_A=24.0)
+    assert not passes_geometry_gates(50.0, 12.0, True, gates, tcr_com_x_A=5.0, tcr_com_z_A=-14.8)
+
+    # DockingGeometry exposes CoM X and Z above the groove floor
+    canon = _build_synthetic_tcr_pmhc(crossing_deg=45.0, swap_polarity=False, tilt_deg=5.0)
+    geom = compute_docking_geometry(canon)
+    assert geom.tcr_com_z_A > 15.0
+    assert passes_geometry_gates(
+        geom.crossing_angle_deg,
+        geom.incident_angle_deg,
+        geom.canonical_polarity,
+        gates,
+        tcr_com_x_A=geom.tcr_com_x_A,
+        tcr_com_z_A=geom.tcr_com_z_A,
+    )
+
+    # Zero linear crossing-angle penalty inside [25, 85] deg
+    pep = [_make_residue("C", i, "TYR", "Y", (float(i * 3), 0.0, 0.0)) for i in range(1, 10)]
+    tcr_a = [_make_residue("D", 1, "SER", "S", (18.0, 3.5, 0.0))]  # contacts P6 (C-term)
+    tcr_b = [_make_residue("E", 1, "SER", "S", (21.0, 3.5, 0.0))]  # contacts P7 (C-term)
+    fit_40 = score_germline_fit(tcr_a, tcr_b, pep, crossing_angle_deg=40.0, gates=gates)
+    fit_68 = score_germline_fit(tcr_a, tcr_b, pep, crossing_angle_deg=67.9, gates=gates)
+    assert fit_40.angle_penalty == 0.0
+    assert fit_68.angle_penalty == 0.0
+    assert fit_40.germline_score == fit_68.germline_score
+
+    # Central/C-terminal footprint (+5 A) outscores N-terminal Self-TAA drift (-1 A)
+    fit_cterm = score_germline_fit(tcr_a, tcr_b, pep, tcr_com_x_A=5.0, gates=gates)
+    fit_nterm = score_germline_fit(tcr_a, tcr_b, pep, tcr_com_x_A=-1.0, gates=gates)
+    assert fit_cterm.germline_score > fit_nterm.germline_score
+
+    # P4-P9 germline contacts outscore N-terminal P1-P3 germline clamping
+    tcr_nterm_only = [_make_residue("D", 1, "SER", "S", (3.0, 3.5, 0.0))]  # contacts P1
+    tcr_cterm_only = [_make_residue("D", 1, "SER", "S", (21.0, 3.5, 0.0))]  # contacts P7
+    fit_p1 = score_germline_fit(tcr_nterm_only, [], pep, gates=gates)
+    fit_p7 = score_germline_fit(tcr_cterm_only, [], pep, gates=gates)
+    assert fit_p7.germline_score > fit_p1.germline_score
+
+    # Heavy germline alpha1/R65 MHC clamping is penalized when mhc_res is provided
+    mhc_a1_heavy = [
+        _make_residue("A", 65, "ARG", "R", (0.0, 0.0, 0.0)),
+        *[_make_residue("A", 60 + i, "LEU", "L", (0.5 * i, 0.0, 0.0)) for i in range(12)],
+    ]
+    tcr_clamped = [_make_residue("D", i, "LEU", "L", (0.2 * i, 2.5, 0.0)) for i in range(1, 15)]
+    fit_clean_mhc = score_germline_fit(tcr_clamped, [], pep, mhc_res=[], gates=gates)
+    fit_self_mhc = score_germline_fit(tcr_clamped, [], pep, mhc_res=mhc_a1_heavy, gates=gates)
+    assert fit_self_mhc.germline_score < fit_clean_mhc.germline_score
+
+
+def test_empirical_stage2_cdr3b_hydrophobicity_and_poly_gly_guards() -> None:
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        compute_cdr3_gly_pro_fraction,
+        compute_cdr3_hydrophobic_fraction,
+        filter_developability_and_tcraft,
+    )
+
+    # Clean natural agonist CDR3beta passes cleanly
+    clean_b = filter_developability_and_tcraft(
+        "CASSQDRTYEQYF", chain="beta", expected_v_anchor="C", expected_j_anchor="F"
+    )
+    assert clean_b.passes_clean
+    assert not clean_b.has_high_hydrophobicity
+    assert not clean_b.is_poly_gly_pro_depleted
+    assert compute_cdr3_hydrophobic_fraction("CASSQDRTYEQYF") < 0.25
+
+    # Self-TAA-like hydrophobic CDR3beta triggers HIGH_CDR3B_HYDROPHOBICITY
+    hydro_b = filter_developability_and_tcraft(
+        "CASSVLIWFAVF", chain="beta", expected_v_anchor="C", expected_j_anchor="F"
+    )
+    assert hydro_b.has_high_hydrophobicity
+    assert "HIGH_CDR3B_HYDROPHOBICITY" in hydro_b.warnings
+    assert not hydro_b.passes_clean
+
+    # Same hydrophobic loop on alpha chain is not flagged by the beta-specific guard
+    hydro_a = filter_developability_and_tcraft(
+        "CASSVLIWFAVF", chain="alpha", expected_v_anchor="C", expected_j_anchor="F"
+    )
+    assert not hydro_a.has_high_hydrophobicity
+
+    # 9ZEP/9ZER/9ZES-style poly-Gly/Pro germline clamp triggers POLY_GLY_PRO_DEPLETED
+    polyg_b = filter_developability_and_tcraft(
+        "CASGGPGPGPGPF", chain="beta", expected_v_anchor="C", expected_j_anchor="F"
+    )
+    assert compute_cdr3_gly_pro_fraction("CASGGPGPGPGPF") > 0.55
+    assert polyg_b.is_poly_gly_pro_depleted
+    assert "POLY_GLY_PRO_DEPLETED" in polyg_b.warnings
+    assert not polyg_b.passes_clean
+
+
+def test_empirical_stage3_4_interface_metrics_gates_ranking_and_csv_roundtrip(
+    tmp_path: Path,
+) -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        compute_empirical_interface_metrics,
+        compute_final_score,
+        compute_tcr_com_footprint,
+        evaluate_cofold_pair,
+        passes_cofold_gates,
+    )
+
+    manifest = load_design_manifest()
+    gates = manifest.geometry_gates
+
+    # 1. CoM X / Z footprint distinguishes canonical above-groove vs 6UZ1-style below-groove
+    a1_ca = [(-10.0 + 2.0 * i, 7.5, 8.0) for i in range(11)]
+    a2_ca = [(-10.0 + 2.0 * i, -7.5, 8.0) for i in range(11)]
+    floor_ca = [(-8.0 + 2.0 * i, 0.0, 0.0) for i in range(9)]
+    pep_ca = [(-12.0 + 3.0 * i, 0.0, 6.0) for i in range(9)]
+    va_ok = [(4.0, -5.0, 24.0), (5.0, -4.0, 26.0)]
+    vb_ok = [(6.0, 5.0, 24.0), (7.0, 4.0, 26.0)]
+    cx_ok, cz_ok = compute_tcr_com_footprint(a1_ca, a2_ca, pep_ca, va_ok, vb_ok, floor_ca=floor_ca)
+    assert 4.0 <= cx_ok <= 7.0
+    assert cz_ok > 20.0
+
+    va_side = [(-10.0, -5.0, -14.0), (-11.0, -4.0, -15.0)]
+    vb_side = [(-9.0, 5.0, -14.0), (-10.0, 4.0, -15.0)]
+    cx_side, cz_side = compute_tcr_com_footprint(
+        a1_ca, a2_ca, pep_ca, va_side, vb_side, floor_ca=floor_ca
+    )
+    assert cx_side < -2.0
+    assert cz_side < 0.0
+
+    # 2. Pure-Python empirical interface metrics (P4-P8, H-bonds, hydrophobic MHC, R65, alpha1/2)
+    tcr_atoms = [
+        ((0.0, 0.0, 3.0), "TYR", "O"),  # H-bond + contact with pep P7
+        ((0.0, 0.0, 4.0), "VAL", "C"),  # hydrophobic contact with MHC alpha1 Leu62 & Arg65
+        ((10.0, 0.0, 4.0), "SER", "O"),  # contact with MHC alpha2 Gln155
+    ]
+    pep_atoms = [
+        ((0.0, 0.0, 0.0), 7, "N"),  # P7 polar atom (3.0 A -> contact + P4-P8 + H-bond)
+        ((20.0, 0.0, 0.0), 1, "C"),  # P1 far away
+    ]
+    mhc_atoms = [
+        ((0.0, 0.0, 7.0), 65, "ARG", True),  # HLA R65 + alpha1
+        ((0.0, 1.0, 7.0), 62, "LEU", True),  # HLA alpha1 hydrophobic (contacts VAL)
+        ((10.0, 0.0, 7.0), 155, "GLN", True),  # HLA alpha2
+    ]
+    iface = compute_empirical_interface_metrics(tcr_atoms, pep_atoms, mhc_atoms)
+    assert iface["pep_contacts"] == 2
+    assert iface["pep_contacts_p4_p8"] == 2
+    assert iface["pep_hbonds"] == 1
+    assert iface["hydrophobic_mhc"] == 1
+    assert iface["contacts_hla_r65"] == 2
+    assert iface["mhc_alpha1_fraction"] == pytest.approx(4 / 5, abs=1e-4)
+
+    # 3. Hard gates reject 6UZ1 side-binder, crossing > 85, incident > 25, pep_frac < 0.25
+    cand = DesignedCandidateRecord(
+        candidate_id="emp_1",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="ligandmpnn",
+        V_alpha="TRAV27",
+        J_alpha="TRAJ20",
+        CDR3_alpha="CAVRSSNDYKLSF",
+        V_beta="TRBV19",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSQDRTYEQYF",
+    )
+    bad_pose = evaluate_cofold_pair(
+        cand,
+        {
+            "iptm": 0.92,
+            "cdr3_pep_ipae": 2.5,
+            "crossing_angle_deg": 88.0,
+            "incident_angle_deg": 28.0,
+            "canonical_polarity": True,
+            "pep_contact_fraction": 0.22,
+            "tcr_com_x_A": -5.0,
+            "tcr_com_z_A": -14.8,
+        },
+        {"iptm": 0.80, "cdr3_pep_ipae": 4.5},
+        gates=gates,
+    )
+    ok, reasons = passes_cofold_gates(bad_pose, gates)
+    assert not ok
+    assert set(reasons) >= {
+        "crossing_angle_out_of_range",
+        "incident_angle_too_high",
+        "low_pep_contact_fraction",
+        "tcr_com_x_too_nterm",
+        "tcr_com_z_side_binding",
+    }
+
+    # 4. Ranking: binary crossing angle (40 deg == 68 deg) & agonist outranks Self-TAA/hydro-MHC
+    ev_40 = evaluate_cofold_pair(
+        cand,
+        {
+            "iptm": 0.92,
+            "cdr3_pep_ipae": 2.5,
+            "crossing_angle_deg": 40.0,
+            "incident_angle_deg": 10.0,
+            "canonical_polarity": True,
+            "pep_contact_fraction": 0.34,
+            "pep_contacts": 125,
+            "pep_contacts_p4_p8": 85,
+            "pep_hbonds": 7,
+            "hydrophobic_mhc": 12,
+            "contacts_hla_r65": 14,
+            "mhc_alpha1_fraction": 0.50,
+            "tcr_com_x_A": 5.5,
+            "tcr_com_z_A": 24.0,
+        },
+        {"iptm": 0.80, "cdr3_pep_ipae": 4.5},
+        gates=gates,
+    )
+    ev_68 = evaluate_cofold_pair(
+        cand,
+        {
+            "iptm": 0.92,
+            "cdr3_pep_ipae": 2.5,
+            "crossing_angle_deg": 68.0,
+            "incident_angle_deg": 10.0,
+            "canonical_polarity": True,
+            "pep_contact_fraction": 0.34,
+            "pep_contacts": 125,
+            "pep_contacts_p4_p8": 85,
+            "pep_hbonds": 7,
+            "hydrophobic_mhc": 12,
+            "contacts_hla_r65": 14,
+            "mhc_alpha1_fraction": 0.50,
+            "tcr_com_x_A": 5.5,
+            "tcr_com_z_A": 24.0,
+        },
+        {"iptm": 0.80, "cdr3_pep_ipae": 4.5},
+        gates=gates,
+    )
+    assert math.isclose(ev_40.final_score, ev_68.final_score, abs_tol=1e-9)
+
+    ev_self_mhc = evaluate_cofold_pair(
+        cand,
+        {
+            "iptm": 0.92,
+            "cdr3_pep_ipae": 2.5,
+            "crossing_angle_deg": 50.0,
+            "incident_angle_deg": 10.0,
+            "canonical_polarity": True,
+            "pep_contact_fraction": 0.26,
+            "pep_contacts": 70,
+            "pep_contacts_p4_p8": 25,
+            "pep_hbonds": 2,
+            "hydrophobic_mhc": 55,
+            "contacts_hla_r65": 48,
+            "mhc_alpha1_fraction": 0.80,
+            "tcr_com_x_A": -0.5,
+            "tcr_com_z_A": 24.0,
+            "cdr3b_hydrophobic_frac": 0.55,
+        },
+        {"iptm": 0.80, "cdr3_pep_ipae": 4.5},
+        gates=gates,
+    )
+    assert (
+        compute_final_score(ev_40, gates=gates)
+        > compute_final_score(ev_self_mhc, gates=gates) + 2.0
+    )
+
+    # 5. CSV roundtrip preserves all 9 empirical diagnostic columns cleanly
+    csv_out = tmp_path / "evaluated_empirical.csv"
+    write_records_csv([ev_40, ev_self_mhc], csv_out, EVALUATED_CANDIDATE_COLUMNS)
+    reloaded = read_records_csv(csv_out, EvaluatedCandidateRecord, EVALUATED_CANDIDATE_COLUMNS)
+    assert len(reloaded) == 2
+    for got, exp in zip(reloaded, [ev_40, ev_self_mhc], strict=True):
+        assert got.pep_contacts == exp.pep_contacts
+        assert got.pep_contacts_p4_p8 == exp.pep_contacts_p4_p8
+        assert got.hydrophobic_mhc == exp.hydrophobic_mhc
+        assert got.contacts_hla_r65 == exp.contacts_hla_r65
+        assert got.mhc_alpha1_fraction == exp.mhc_alpha1_fraction
+        assert got.tcr_com_x_A == exp.tcr_com_x_A
+        assert got.tcr_com_z_A == exp.tcr_com_z_A
+        assert got.pep_hbonds == exp.pep_hbonds
+        assert got.cdr3b_hydrophobic_frac == exp.cdr3b_hydrophobic_frac
+        assert got.final_score == pytest.approx(exp.final_score, abs=1e-4)
+
+
+
 
