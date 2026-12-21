@@ -71,7 +71,9 @@ run_cmd() {
 
 log "Starting TCR co-fold batch | GPUs=${NUM_GPUS} | engines=${ENGINES} | dry_run=${DRY_RUN}"
 
-# 1. Bootstrap Python environment on persistent Network Volume.
+# 1. Bootstrap Python environment on persistent volume with verified RunPod Boltz-2 pins.
+#    (PyTorch >=2.16 removes torch.jit.script, breaking cuequivariance_ops_torch;
+#     torch==2.7.1 + boltz==2.2.1 + cuequivariance-*==0.8.1 is verified on RunPod CUDA 12.)
 VENV_DIR="${WORKSPACE_DIR}/.venv"
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   mkdir -p "${OUT_DIR}" "${MSA_DIR}" "${TARGETS_DIR}" "${BOLTZ_CACHE}" "${PROTENIX_ROOT_DIR}"
@@ -81,9 +83,17 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   # shellcheck source=/dev/null
   source "${VENV_DIR}/bin/activate"
   python3 -m pip install --upgrade pip >/dev/null
-  python3 -m pip install -e "${REPO_DIR}" >/dev/null
-  python3 -c "import gemmi, numpy, yaml" 2>/dev/null || \
-    python3 -m pip install "gemmi" "numpy" "pyyaml" >/dev/null
+  python3 -c "import torch, boltz, cuequivariance_ops_torch, gemmi, numpy, yaml; assert hasattr(torch.jit, 'script')" 2>/dev/null || {
+    python3 -m pip uninstall -y torchvision torchaudio >/dev/null 2>&1 || true
+    python3 -m pip install --no-cache-dir \
+      "torch==2.7.1" \
+      "boltz==2.2.1" \
+      "cuequivariance-ops-cu12==0.8.1" \
+      "cuequivariance-ops-torch-cu12==0.8.1" \
+      "cuequivariance-torch==0.8.1" \
+      "gemmi" "numpy" "pyyaml" >/dev/null
+  }
+  python3 -m pip install --no-deps -e "${REPO_DIR}" >/dev/null
 fi
 
 # 2. Verify/sync target conformers and precomputed MSAs (optional remote URL or Modal sync).

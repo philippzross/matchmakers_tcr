@@ -1351,3 +1351,585 @@ def test_portfolio_200_slot_diversity_basin_weighting_and_validated_export(
     payload = json.loads(capsys.readouterr().out)
     assert payload["is_valid"] is True
     assert payload["errors"] == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 0 regression tests (stdlib-only VM compatible)
+# ---------------------------------------------------------------------------
+
+
+def test_ligandmpnn_backend_preflight_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        NUM_AA,
+        CDR3ResidueSpan,
+        LigandMPNNBackend,
+        log_softmax_row,
+    )
+
+    backend_default = LigandMPNNBackend()
+    assert backend_default.checkpoint_name == "ligandmpnn_v_32_020_25.pt"
+
+    ckpt_path = tmp_path / "ligandmpnn_v_32_020_25.pt"
+    ckpt_path.write_bytes(b"fake-ckpt")
+    cif_path = tmp_path / "complex.cif"
+    cif_path.write_text("data_fake\n", encoding="utf-8")
+    repo_dir = tmp_path / "LigandMPNN"
+    repo_dir.mkdir()
+
+    captured: dict[str, object] = {}
+
+    class _FakeTensor:
+        def __init__(self, data: object) -> None:
+            self.data = data
+
+        def clone(self) -> _FakeTensor:
+            if isinstance(self.data, list):
+                return _FakeTensor(
+                    [row[:] if isinstance(row, list) else row for row in self.data]
+                )
+            return _FakeTensor(self.data)
+
+        def detach(self) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            if isinstance(self.data, list) and self.data and isinstance(self.data[0], list):
+                inner = self.data[0]
+                if inner and isinstance(inner[0], list):
+                    return (len(self.data), len(inner), len(inner[0]))
+                return (len(self.data), len(inner))
+            if isinstance(self.data, list):
+                return (len(self.data),)
+            return ()
+
+        def __getitem__(self, idx: object) -> object:
+            if isinstance(idx, tuple):
+                cur: object = self.data
+                for part in idx:
+                    if isinstance(part, slice):
+                        return _FakeTensor(cur[part])  # type: ignore[index]
+                    cur = cur[part]  # type: ignore[index]
+                return cur
+            return self.data[idx]  # type: ignore[index]
+
+        def __setitem__(self, idx: object, val: object) -> None:
+            if isinstance(idx, tuple) and idx[0] == slice(None):
+                col = int(idx[1])
+                for row in self.data:  # type: ignore[union-attr]
+                    row[col] = val
+            else:
+                self.data[idx] = val  # type: ignore[index]
+
+        def __sub__(self, other: float) -> _FakeTensor:
+            return _FakeTensor(
+                [[float(v) - float(other) for v in row] for row in self.data]  # type: ignore[union-attr]
+            )
+
+    # Lightweight fake torch module
+    fake_torch = types.ModuleType("torch")
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.device = lambda s: f"device:{s}"  # type: ignore[attr-defined]
+
+    def _fake_load(path: str, map_location: object = None, weights_only: bool = True) -> dict:
+        captured["torch_load"] = {
+            "path": path,
+            "map_location": map_location,
+            "weights_only": weights_only,
+        }
+        return {
+            "num_edges": 48,
+            "atom_context_num": 25,
+            "model_state_dict": {"w": 1},
+        }
+
+    class _FakeGenerator:
+        def __init__(self, device: object = None) -> None:
+            self.device = device
+            self.seed: int | None = None
+
+        def manual_seed(self, seed: int) -> _FakeGenerator:
+            self.seed = seed
+            return self
+
+    def _fake_randn(
+        shape: list[int], generator: object = None, device: object = None
+    ) -> _FakeTensor:
+        captured["randn_shape"] = tuple(shape)
+        return _FakeTensor([[0.0] * shape[1] for _ in range(shape[0])])
+
+    def _fake_logsumexp(tensor: _FakeTensor, dim: int = 0) -> _FakeTensor:
+        assert dim == 0
+        rows = tensor.data  # type: ignore[assignment]
+        n_batch = len(rows)
+        n_res = len(rows[0])
+        n_aa = len(rows[0][0])
+        out: list[list[float]] = []
+        for r in range(n_res):
+            vec: list[float] = []
+            for a in range(n_aa):
+                vals = [float(rows[b][r][a]) for b in range(n_batch)]
+                m = max(vals)
+                vec.append(m + math.log(sum(math.exp(v - m) for v in vals)))
+            out.append(vec)
+        return _FakeTensor(out)
+
+    fake_torch.load = _fake_load  # type: ignore[attr-defined]
+    fake_torch.tensor = lambda data, dtype=None, device=None: _FakeTensor(list(data))  # type: ignore[attr-defined]
+    fake_torch.Generator = _FakeGenerator  # type: ignore[attr-defined]
+    fake_torch.randn = _fake_randn  # type: ignore[attr-defined]
+    fake_torch.logsumexp = _fake_logsumexp  # type: ignore[attr-defined]
+    fake_torch.no_grad = contextlib.nullcontext  # type: ignore[attr-defined]
+
+    # Deterministic [batch=4, L=11, 21] logits to verify exact log-mean-exp averaging.
+    encoded_chains = ["A", "B", "C", "D", "D", "D", "D", "E", "E", "E", "E"]
+    encoded_ridx = [1, 1, 1, 1, 2, 3, 4, 1, 2, 3, 4]
+    batch_logits = []
+    for b in range(4):
+        res_rows = []
+        for r in range(len(encoded_ridx)):
+            res_rows.append(
+                [float((b * 0.5) + (a == (r % NUM_AA)) * 1.2 - 0.1 * a) for a in range(21)]
+            )
+        batch_logits.append(res_rows)
+
+    class _FakeProteinMPNN:
+        def __init__(self, **kwargs: object) -> None:
+            captured["model_kwargs"] = kwargs
+
+        def load_state_dict(self, state: object) -> None:
+            captured["loaded_state"] = state
+
+        def to(self, device: object) -> _FakeProteinMPNN:
+            return self
+
+        def eval(self) -> _FakeProteinMPNN:
+            return self
+
+        def score(self, feature_dict: dict[str, object], use_sequence: bool = True) -> dict:
+            captured["score_use_sequence"] = use_sequence
+            captured["batch_size"] = feature_dict["batch_size"]
+            captured["symmetry_residues"] = feature_dict["symmetry_residues"]
+            captured["S_after_mask"] = feature_dict["S"].data  # type: ignore[attr-defined]
+            return {"log_probs": _FakeTensor(batch_logits)}
+
+    fake_model_utils = types.ModuleType("model_utils")
+    fake_model_utils.ProteinMPNN = _FakeProteinMPNN  # type: ignore[attr-defined]
+
+    fake_data_utils = types.ModuleType("data_utils")
+
+    def _fake_parse_pdb(pdb_path: str, **kwargs: object) -> tuple:
+        pdict = {"chain_letters": encoded_chains, "R_idx": encoded_ridx}
+        return pdict, None, None, [""] * len(encoded_ridx), None
+
+    def _fake_featurize(protein_dict: dict[str, object], **kwargs: object) -> dict[str, object]:
+        captured["chain_mask"] = list(protein_dict["chain_mask"].data)  # type: ignore[attr-defined]
+        native_s = [[(i % 19) for i in range(len(encoded_ridx))]]
+        return {"S": _FakeTensor(native_s)}
+
+    fake_data_utils.parse_PDB = _fake_parse_pdb  # type: ignore[attr-defined]
+    fake_data_utils.featurize = _fake_featurize  # type: ignore[attr-defined]
+
+    # Lightweight fake gemmi module for _convert_cif_to_pdb_and_map
+    fake_gemmi = types.ModuleType("gemmi")
+    fake_gemmi.EntityType = types.SimpleNamespace(Polymer="polymer")  # type: ignore[attr-defined]
+
+    class _FakeRes:
+        def __init__(self, num: int) -> None:
+            self.entity_type = "polymer"
+            self.seqid = types.SimpleNamespace(num=num, icode=" ")
+
+    class _FakeChain:
+        def __init__(self, name: str, length: int) -> None:
+            self.name = name
+            self._res = [_FakeRes(i + 1) for i in range(length)]
+
+        def __iter__(self):
+            return iter(self._res)
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self._chains = [
+                _FakeChain("A", 1),
+                _FakeChain("B", 1),
+                _FakeChain("C", 1),
+                _FakeChain("D", 4),
+                _FakeChain("E", 4),
+            ]
+
+        def __iter__(self):
+            return iter(self._chains)
+
+        def __len__(self) -> int:
+            return len(self._chains)
+
+        def __getitem__(self, idx: int) -> _FakeChain:
+            return self._chains[idx]
+
+        def __delitem__(self, idx: int) -> None:
+            del self._chains[idx]
+
+        def find_chain(self, name: str) -> _FakeChain:
+            for c in self._chains:
+                if c.name == name:
+                    return c
+            raise KeyError(name)
+
+    class _FakeStruct:
+        def __init__(self) -> None:
+            self._model = _FakeModel()
+
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, idx: int) -> _FakeModel:
+            return self._model
+
+        def clone(self) -> _FakeStruct:
+            return _FakeStruct()
+
+        def write_minimal_pdb(self, pdb_path: str) -> None:
+            Path(pdb_path).write_text("END\n", encoding="utf-8")
+
+    fake_gemmi.read_structure = lambda p: _FakeStruct()  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "model_utils", fake_model_utils)
+    monkeypatch.setitem(sys.modules, "data_utils", fake_data_utils)
+    monkeypatch.setitem(sys.modules, "gemmi", fake_gemmi)
+
+    backend = LigandMPNNBackend(
+        weights_dir=tmp_path,
+        ligandmpnn_repo_dir=repo_dir,
+        seed=17,
+    )
+    alpha_lp, beta_lp = backend.score_cdr3_position_log_probs(
+        str(cif_path),
+        CDR3ResidueSpan(
+            chain="D", start_idx=1, end_idx=3, v_anchor="C", j_anchor="F", template_cdr3="CGDF"
+        ),  # D2, D3 -> indices 4, 5
+        CDR3ResidueSpan(
+            chain="E", start_idx=1, end_idx=3, v_anchor="C", j_anchor="F", template_cdr3="CGSF"
+        ),  # E2, E3 -> indices 8, 9
+    )
+
+    assert captured["torch_load"]["weights_only"] is False  # type: ignore[index]
+    model_kwargs = captured["model_kwargs"]
+    assert model_kwargs["k_neighbors"] == 48  # type: ignore[index]
+    assert model_kwargs["atom_context_num"] == 25  # type: ignore[index]
+    assert model_kwargs["ligand_mpnn_use_side_chain_context"] is True  # type: ignore[index]
+
+    # 1.0 on designable CDR3 interior (indices 4,5,8,9), 0.0 on fixed residues
+    expected_mask = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+    assert captured["chain_mask"] == expected_mask
+
+    # Native CDR3 residue identities masked to 20 ('X'), fixed identities untouched
+    s_masked = captured["S_after_mask"][0]  # type: ignore[index]
+    for idx, m in enumerate(expected_mask):
+        if m == 1.0:
+            assert s_masked[idx] == 20
+        else:
+            assert s_masked[idx] == (idx % 19)
+
+    assert captured["batch_size"] == 4
+    assert captured["symmetry_residues"] == [[]]
+    assert captured["randn_shape"] == (4, len(encoded_ridx))
+    assert captured["score_use_sequence"] is True
+
+    # Verify exact log-mean-exp over dim 0 + log_softmax renormalization over 20 AAs
+    def _expected_row(res_idx: int) -> list[float]:
+        avg = []
+        for a in range(NUM_AA):
+            vals = [batch_logits[b][res_idx][a] for b in range(4)]
+            mx = max(vals)
+            avg.append(mx + math.log(sum(math.exp(v - mx) for v in vals)) - math.log(4))
+        return log_softmax_row(avg)
+
+    assert len(alpha_lp) == 2 and len(beta_lp) == 2
+    assert alpha_lp[0] == pytest.approx(_expected_row(4))
+    assert alpha_lp[1] == pytest.approx(_expected_row(5))
+    assert beta_lp[0] == pytest.approx(_expected_row(8))
+    assert beta_lp[1] == pytest.approx(_expected_row(9))
+    assert math.isclose(sum(math.exp(v) for v in alpha_lp[0]), 1.0, rel_tol=1e-9)
+
+
+def test_prepare_cofold_jobs_basin_stratification_and_scaffold_diversity(tmp_path: Path) -> None:
+    from collections import Counter
+
+    from matchmakers_tcr.pipelines.cofold_screen import prepare_cofold_jobs
+
+    manifest = load_design_manifest()
+    cands: list[DesignedCandidateRecord] = []
+
+    # Skew scores heavily toward YLS_MD0 and AID_M0, and pack multiple candidates per scaffold.
+    for target_id, epitope, basins in (
+        ("YLS", "YLSGLNYLV", ("YLS_MD0", "YLS_S1")),
+        ("AID", "AIDAALTFV", ("AID_M0", "AID_M4")),
+    ):
+        for b_idx, basin in enumerate(basins):
+            for i in range(12):
+                scaf_idx = 0 if i < 5 else (i % 4)
+                base_score = 10.0 if b_idx == 0 else 4.0
+                cands.append(
+                    DesignedCandidateRecord(
+                        candidate_id=f"{target_id}_{basin}_{i:02d}",
+                        target_id=target_id,
+                        Epitope=epitope,
+                        design_conformer_id=basin,
+                        scaffold_id=f"{basin}_S{scaf_idx}",
+                        design_engine="ligandmpnn",
+                        V_alpha="TRAV12-2",
+                        J_alpha="TRAJ20",
+                        CDR3_alpha=f"CAVRDAA{i:01d}KLTF".replace("0", "G")
+                        .replace("1", "S")
+                        .replace("2", "A")
+                        .replace("3", "V")
+                        .replace("4", "L")
+                        .replace("5", "I")
+                        .replace("6", "Y")
+                        .replace("7", "W")
+                        .replace("8", "R")
+                        .replace("9", "D"),
+                        V_beta="TRBV6-5",
+                        J_beta="TRBJ2-7",
+                        CDR3_beta="CASSLGQAYEQYF",
+                        composite_gen_score=base_score - 0.1 * i,
+                    )
+                )
+
+    jobs = prepare_cofold_jobs(
+        cands,
+        manifest,
+        tmp_path / "cofold",
+        engines=("boltz2_xray",),
+        include_decoys=False,
+        max_candidates_per_target=10,
+    )
+    target_jobs = [j for j in jobs if j.condition == "target"]
+    cand_by_id = {c.candidate_id: c for c in cands}
+
+    assert len(target_jobs) == 20
+    yls_picked = [cand_by_id[j.candidate_id] for j in target_jobs if j.target_id == "YLS"]
+    aid_picked = [cand_by_id[j.candidate_id] for j in target_jobs if j.target_id == "AID"]
+
+    assert Counter(c.design_conformer_id for c in yls_picked) == {"YLS_MD0": 5, "YLS_S1": 5}
+    assert Counter(c.design_conformer_id for c in aid_picked) == {"AID_M0": 5, "AID_M4": 5}
+    # Soft cap of 2 per scaffold_id respected across all basins
+    assert max(Counter(c.scaffold_id for c in yls_picked).values()) <= 2
+    assert max(Counter(c.scaffold_id for c in aid_picked).values()) <= 2
+
+
+def test_assign_induced_fit_conformer_nested_paths_and_include_wt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines import cofold_screen
+
+    manifest = load_design_manifest()
+    yls = manifest.targets["YLS"]
+
+    # Create nested layout: targets/YLS/<modal_name>
+    targets_nested = tmp_path / "targets_nested"
+    yls_dir = targets_nested / "YLS"
+    yls_dir.mkdir(parents=True)
+    for conf in yls.conformers:
+        (yls_dir / Path(conf.modal_path).name).write_text(conf.conformer_id, encoding="utf-8")
+
+    # Also test flat fallback layout: targets_flat/<modal_name>
+    targets_flat = tmp_path / "targets_flat"
+    targets_flat.mkdir()
+    for conf in yls.positive_eval_conformers:
+        (targets_flat / Path(conf.modal_path).name).write_text(conf.conformer_id, encoding="utf-8")
+
+    mob_cif = tmp_path / "mob.cif"
+    mob_cif.write_text("MOB", encoding="utf-8")
+
+    # Stub numpy and structure helpers so test runs in stdlib-only local VM.
+    fake_np = types.ModuleType("numpy")
+    fake_np.array = lambda data, dtype=float: list(data)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+
+    rmsd_by_conf = {
+        "YLS_MD0": 0.85,
+        "YLS_S1": 0.42,  # nearest non-WT!
+        "YLS_S0": 1.15,
+        "YLS_S2": 1.40,
+        "YLS_WT_S1": 0.15,  # intentionally lowest RMSD, must NOT become nearest_id
+        "YLS_WT_MD1": 1.80,
+        "YLS_WT_S0": 2.05,
+    }
+    monkeypatch.setattr(
+        cofold_screen,
+        "_read_gemmi_structure",
+        lambda p: [
+            {
+                "A": Path(p).read_text(encoding="utf-8"),
+                "C": Path(p).read_text(encoding="utf-8"),
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_chain_ca_by_seqid",
+        lambda tag: {i: (tag, float(i)) for i in range(1, 20)},
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_kabsch_rmsd_after_groove_fit",
+        lambda mg, rg, mp, rp: rmsd_by_conf[rg[0][0]],
+    )
+
+    nearest_id, nearest_rmsd, rows = cofold_screen.assign_induced_fit_conformer(
+        mob_cif,
+        yls,
+        targets_nested,
+        candidate_id="cand_yls_01",
+        include_wt=True,
+        cofold_iptm=0.81,
+        cofold_cdr3_pep_ipae=3.2,
+    )
+    assert nearest_id == "YLS_S1"
+    assert nearest_rmsd is not None and math.isclose(nearest_rmsd, 0.42, abs_tol=1e-9)
+    assert len(rows) == 7
+    assert {r.eval_conformer_id for r in rows} == {c.conformer_id for c in yls.conformers}
+    assert sum(1 for r in rows if r.is_wt) == 3
+
+    nearest_flat, rmsd_flat, rows_flat = cofold_screen.assign_induced_fit_conformer(
+        mob_cif,
+        yls,
+        targets_flat,
+        candidate_id="cand_yls_01",
+        include_wt=False,
+    )
+    assert nearest_flat == "YLS_S1"
+    assert rmsd_flat is not None and math.isclose(rmsd_flat, 0.42, abs_tol=1e-9)
+    assert len(rows_flat) == 4
+
+
+def test_stage2_zero_proxy_weights_and_basin_stratification(tmp_path: Path) -> None:
+    """Verify proxy/fallback weights zero out by default and Stage 2 stratifies across basins."""
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        ContrastiveDesignConfig,
+        HermesBackend,
+        MockInverseFoldingBackend,
+        VDJNativenessPrior,
+        run_contrastive_design_pipeline,
+    )
+
+    manifest = load_design_manifest()
+    scaffolds = [
+        ScaffoldRecord(
+            scaffold_id="YLS_YLS_MD0_TEST1",
+            target_id="YLS",
+            positive_conformer_id="YLS_MD0",
+            pdb_id="20XF",
+            v_alpha="TRAV17",
+            j_alpha="TRAJ27",
+            v_beta="TRBV12-4",
+            j_beta="TRBJ2-2",
+            template_cdr3_alpha="CATDAGNQF",
+            template_cdr3_beta="CASSLGQAYEQYF",
+            cdr3a_len=11,
+            cdr3b_len=13,
+            crossing_angle_deg=45.0,
+            incident_angle_deg=3.0,
+            canonical_polarity=True,
+            germline_pep_clashes=0,
+            germline_pep_contacts=20,
+            germline_score=6.0,
+            docked_target_cif="fake_md0_target.cif",
+            docked_wt_cifs_json=json.dumps({"YLS_WT_S1": "fake_md0_wt.cif"}),
+            docked_mhc_only_cif="fake_md0_mhc.cif",
+        ),
+        ScaffoldRecord(
+            scaffold_id="YLS_YLS_S1_TEST2",
+            target_id="YLS",
+            positive_conformer_id="YLS_S1",
+            pdb_id="4QOK",
+            v_alpha="TRAV12-2",
+            j_alpha="TRAJ27",
+            v_beta="TRBV30",
+            j_beta="TRBJ2-2",
+            template_cdr3_alpha="CAVDAGNQF",
+            template_cdr3_beta="CAWSLGQAYEQYF",
+            cdr3a_len=11,
+            cdr3b_len=13,
+            crossing_angle_deg=50.0,
+            incident_angle_deg=5.0,
+            canonical_polarity=True,
+            germline_pep_clashes=0,
+            germline_pep_contacts=20,
+            germline_score=6.0,
+            docked_target_cif="fake_s1_target.cif",
+            docked_wt_cifs_json=json.dumps({"YLS_WT_S1": "fake_s1_wt.cif"}),
+            docked_mhc_only_cif="fake_s1_mhc.cif",
+        ),
+    ]
+    res = run_contrastive_design_pipeline(
+        manifest=manifest,
+        scaffolds=scaffolds,
+        out_dir=tmp_path / "gen_out",
+        config=ContrastiveDesignConfig(
+            lambda_wt=1.1,
+            n_samples_per_scaffold=10,
+            max_candidates_per_target=8,
+            zero_proxy_weights=True,
+        ),
+        targets=["YLS"],
+        if_scorer=MockInverseFoldingBackend(seed=7),
+        physics_scorer=HermesBackend(use_hermes=False),
+        repertoire_prior=VDJNativenessPrior(use_olga=False),
+    )
+    assert res.stats["effective_weights"] == {"w_mpnn": 1.0, "w_hermes": 0.0, "w_pgen": 0.0}
+    assert len(res.candidates) == 8
+    by_conf = {
+        cid: sum(1 for c in res.candidates if c.design_conformer_id == cid)
+        for cid in ("YLS_MD0", "YLS_S1")
+    }
+    assert by_conf == {"YLS_MD0": 4, "YLS_S1": 4}
+    for cand in res.candidates:
+        if cand.dev_warnings_count == 0:
+            assert math.isclose(cand.composite_gen_score, cand.mpnn_contrast_score, abs_tol=1e-6)
+
+    # Verify margin_anchored=True keeps +1.0 foldability anchor even when lambda_wt + lambda_mhc > 1
+    from matchmakers_tcr.pipelines.contrastive_design import AA_TO_IDX, compute_contrastive_logits
+
+    bad_idx = AA_TO_IDX["P"]
+    good_idx = AA_TO_IDX["Y"]
+    t_row = [-4.0] * 20
+    w_row = [-4.0] * 20
+    m_row = [-4.0] * 20
+    t_row[bad_idx] = w_row[bad_idx] = m_row[bad_idx] = -6.0  # bad everywhere
+    t_row[good_idx] = -1.5  # folded on target
+    w_row[good_idx] = -2.5  # disfavored on WT (+1.0 margin)
+    m_row[good_idx] = -2.5  # disfavored on MHC (+1.0 margin)
+
+    anchored = compute_contrastive_logits(
+        [t_row],
+        [[w_row]],
+        [m_row],
+        lambda_wt=1.5,
+        lambda_mhc=0.5,
+        normalize_inputs=False,
+        margin_anchored=True,
+    )[0]
+    assert anchored[good_idx] > anchored[bad_idx]
+    assert math.isclose(anchored[bad_idx], -6.0, abs_tol=1e-9)
+    assert math.isclose(anchored[good_idx], -1.5 + 1.5 * 1.0 + 0.5 * 1.0, abs_tol=1e-9)
+
+
+

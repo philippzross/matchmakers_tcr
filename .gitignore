@@ -44,3 +44,11 @@ experiments/*
 # Keep local submission drafts untracked until explicitly added
 submissions/*
 !submissions/.gitkeep
+
+# Secrets, environment files, and private keys
+.env
+.env.*
+*.pem
+*.key
+id_runpod*
+

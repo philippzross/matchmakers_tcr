@@ -327,15 +327,24 @@ def compute_contrastive_logits(
     disallow_internal_cys: bool = True,
     forbidden_aas: Collection[str] = (),
     normalize_inputs: bool = True,
+    margin_anchored: bool = False,
 ) -> list[list[float]]:
     """Combine target, WT, MHC-only, and repertoire prior log-probabilities.
 
     Implements at each designable interior CDR3 position ``i`` and amino acid ``a``:
 
+    - Classic form (``margin_anchored=False``):
         L_tilde(i, a) = agg_target(logP(a | target_k))
                         - lambda_wt * agg_wt(logP(a | wt_m))
                         - lambda_mhc * logP(a | mhc_only)
                         + gamma_repertoire * logP_prior(a)
+    - Margin-anchored form (``margin_anchored=True``):
+        L_tilde(i, a) = agg_target(logP(a | target_k))
+                        + lambda_wt * (target - agg_wt(wt))
+                        + lambda_mhc * (target - mhc_only)
+                        + gamma_repertoire * logP_prior(a)
+      which preserves a constant ``+1.0`` foldability anchor on ``target`` even when
+      ``lambda_wt + lambda_mhc > 1.0``.
 
     Parameters
     ----------
@@ -356,6 +365,9 @@ def compute_contrastive_logits(
         Additional one-letter amino acids masked to ``-inf`` at all interior positions.
     normalize_inputs:
         Apply ``log_softmax`` row-wise to raw logits before combining.
+    margin_anchored:
+        When ``True``, add ``lambda_wt * (target - wt) + lambda_mhc * (target - mhc)``
+        to ``target`` so sum of weights on baseline log-likelihood is always ``+1.0``.
     """
     if wt_agg not in {"max", "mean"}:
         raise ValueError(f"Unsupported wt_agg={wt_agg!r}; expected 'max' or 'mean'.")
@@ -411,13 +423,17 @@ def compute_contrastive_logits(
             if a in masked_indices:
                 row.append(-math.inf)
                 continue
-            val = target_mat[i][a]
+            t_val = target_mat[i][a]
+            val = t_val
             if wt_mats:
                 wt_vals = [wm[i][a] for wm in wt_mats]
                 wt_term = max(wt_vals) if wt_agg == "max" else sum(wt_vals) / len(wt_vals)
-                val -= lambda_wt * wt_term
+                val += lambda_wt * (t_val - wt_term) if margin_anchored else -lambda_wt * wt_term
             if mhc_mat is not None:
-                val -= lambda_mhc * mhc_mat[i][a]
+                mhc_val = mhc_mat[i][a]
+                val += (
+                    lambda_mhc * (t_val - mhc_val) if margin_anchored else -lambda_mhc * mhc_val
+                )
             if prior_mat is not None:
                 val += gamma_repertoire * prior_mat[i][a]
             row.append(val)
@@ -1002,7 +1018,7 @@ class LigandMPNNBackend:
     def __init__(
         self,
         weights_dir: str | Path = "/weights/ligandmpnn",
-        checkpoint_name: str = "ligandmpnn_v_48_020.pt",
+        checkpoint_name: str = "ligandmpnn_v_32_020_25.pt",
         model_type: str = "ligand_mpnn",
         device: str | None = None,
         ligandmpnn_repo_dir: str | Path | None = None,
@@ -1074,8 +1090,8 @@ class LigandMPNNBackend:
             ckpt_path = self._resolve_checkpoint()
             device_str = self.device_override or ("cuda" if torch.cuda.is_available() else "cpu")
             self._device = torch.device(device_str)
-            checkpoint = torch.load(str(ckpt_path), map_location=self._device)
-            k_neighbors = int(checkpoint.get("num_edges", 48))
+            checkpoint = torch.load(str(ckpt_path), map_location=self._device, weights_only=False)
+            k_neighbors = int(checkpoint.get("num_edges", 32))
             model = model_utils.ProteinMPNN(
                 node_features=128,
                 edge_features=128,
@@ -1086,6 +1102,7 @@ class LigandMPNNBackend:
                 device=self._device,
                 model_type=self.model_type,
                 atom_context_num=int(checkpoint.get("atom_context_num", 25)),
+                ligand_mpnn_use_side_chain_context=(self.model_type == "ligand_mpnn"),
             )
             model.load_state_dict(checkpoint["model_state_dict"])
             model.to(self._device)
@@ -1193,9 +1210,9 @@ class LigandMPNNBackend:
             res_to_pos = {k: idx for idx, k in enumerate(encoded_residues)}
             design_set = set(keys_a) | set(keys_b)
 
-            # Mask ONLY interior CDR3α/β residues on Chains D & E (0 = designable, 1 = fixed).
+            # Mask ONLY interior CDR3α/β residues on Chains D & E (1 = designable, 0 = fixed).
             chain_mask = torch.tensor(
-                [0.0 if k in design_set else 1.0 for k in encoded_residues],
+                [1.0 if k in design_set else 0.0 for k in encoded_residues],
                 dtype=torch.float32,
                 device=device,
             )
@@ -1208,16 +1225,29 @@ class LigandMPNNBackend:
                 number_of_ligand_atoms=25,
                 model_type=self.model_type,
             )
+            # Mask native template CDR3 residue identities so epitope template biases do not leak.
             n_res = len(encoded_residues)
-            # Random decoding order with fixed seed over designable positions.
+            s_masked = feature_dict["S"].clone()
+            for idx in range(n_res):
+                if chain_mask[idx] == 1.0:
+                    s_masked[:, idx] = 20  # 'X'
+            feature_dict["S"] = s_masked
+
+            n_order_samples = 4
+            feature_dict["batch_size"] = n_order_samples
+            feature_dict["symmetry_residues"] = [[]]
+            # Random decoding orders with fixed seed over designable positions.
             gen = torch.Generator(device=device)
             gen.manual_seed(self.seed)
-            randn = torch.randn([1, n_res], generator=gen, device=device)
+            randn = torch.randn([n_order_samples, n_res], generator=gen, device=device)
             feature_dict["randn"] = randn
 
             with torch.no_grad():
                 output = model.score(feature_dict, use_sequence=True)
-            log_probs_tensor = output["log_probs"][0].detach().cpu()  # [L, 21]
+            lp = output["log_probs"]
+            log_probs_tensor = (
+                torch.logsumexp(lp, dim=0) - math.log(lp.shape[0])
+            ).detach().cpu()  # [L, 21]
 
             def _extract_span(keys: list[str]) -> list[list[float]]:
                 rows: list[list[float]] = []
@@ -1658,12 +1688,13 @@ def score_candidates_all_conformers(
                     ),
                     6,
                 )
-            except FileNotFoundError:
+            except (FileNotFoundError, ValueError) as exc:
                 logger.warning(
-                    "Skipping MPNN all-conformer score for %s/%s: missing %s",
+                    "Skipping MPNN all-conformer score for %s/%s (%s): %s",
                     cand.candidate_id,
                     conf.conformer_id,
                     cif_path,
+                    exc,
                 )
 
             hermes_score, clashes = active_phys.score_complex(
@@ -1706,10 +1737,13 @@ class ContrastiveDesignConfig:
     disallow_homopolymer: bool = True
     score_all_conformers: bool = False
     max_candidates_per_target: int | None = None
+    max_per_scaffold: int | None = 5
     use_multistate_positive: bool = False
+    margin_anchored: bool = True
     w_mpnn: float = 1.0
     w_hermes: float = 0.5
     w_pgen: float = 0.05
+    zero_proxy_weights: bool = True
     dev_warning_penalty: float = 1.5
     pgen_baseline: float = -20.0
 
@@ -1895,6 +1929,7 @@ def run_contrastive_design_pipeline(
             target_weights=target_weights if len(target_lp_a_list) > 1 else None,
             disallow_internal_cys=cfg.disallow_internal_cys,
             normalize_inputs=False,
+            margin_anchored=cfg.margin_anchored,
         )
         contrast_b = compute_contrastive_logits(
             target_lp_b_list if len(target_lp_b_list) > 1 else target_lp_b_list[0],
@@ -1908,6 +1943,7 @@ def run_contrastive_design_pipeline(
             target_weights=target_weights if len(target_lp_b_list) > 1 else None,
             disallow_internal_cys=cfg.disallow_internal_cys,
             normalize_inputs=False,
+            margin_anchored=cfg.margin_anchored,
         )
 
         alphas = sample_contrastive_cdr3(
@@ -1996,11 +2032,21 @@ def run_contrastive_design_pipeline(
                 if mhc_lp_a is not None and mhc_lp_b is not None
                 else None
             )
-            mpnn_contrast = mpnn_target_ll
-            if mpnn_wt_ll is not None:
-                mpnn_contrast -= cfg.lambda_wt * mpnn_wt_ll
-            if mpnn_mhc_ll is not None:
-                mpnn_contrast -= cfg.lambda_mhc * mpnn_mhc_ll
+            if cfg.margin_anchored:
+                if mpnn_wt_ll is None and mpnn_mhc_ll is None:
+                    mpnn_contrast = mpnn_target_ll
+                else:
+                    mpnn_contrast = 0.0
+                    if mpnn_wt_ll is not None:
+                        mpnn_contrast += cfg.lambda_wt * (mpnn_target_ll - mpnn_wt_ll)
+                    if mpnn_mhc_ll is not None:
+                        mpnn_contrast += cfg.lambda_mhc * (mpnn_target_ll - mpnn_mhc_ll)
+            else:
+                mpnn_contrast = mpnn_target_ll
+                if mpnn_wt_ll is not None:
+                    mpnn_contrast -= cfg.lambda_wt * mpnn_wt_ll
+                if mpnn_mhc_ll is not None:
+                    mpnn_contrast -= cfg.lambda_mhc * mpnn_mhc_ll
 
             hermes_target, _ = active_phys.score_complex(
                 pos_cifs[0][0], cdr3_a, cdr3_b, span_a, span_b
@@ -2047,14 +2093,20 @@ def run_contrastive_design_pipeline(
             )
             dev_warnings = chk_a.warnings_count + chk_b.warnings_count
 
+            eff_w_hermes = (
+                0.0 if (cfg.zero_proxy_weights and active_phys.is_proxy) else cfg.w_hermes
+            )
+            eff_w_pgen = (
+                0.0 if (cfg.zero_proxy_weights and active_prior.is_fallback) else cfg.w_pgen
+            )
             comp_score = compute_composite_gen_score(
                 mpnn_contrast_score=mpnn_contrast,
                 hermes_contrast_score=hermes_contrast,
                 vdj_log_pgen=vdj_log_pgen,
                 dev_warnings_count=dev_warnings,
                 w_mpnn=cfg.w_mpnn,
-                w_hermes=cfg.w_hermes,
-                w_pgen=cfg.w_pgen,
+                w_hermes=eff_w_hermes,
+                w_pgen=eff_w_pgen,
                 dev_warning_penalty=cfg.dev_warning_penalty,
                 pgen_baseline=cfg.pgen_baseline,
             )
@@ -2091,12 +2143,56 @@ def run_contrastive_design_pipeline(
 
     all_candidates: list[DesignedCandidateRecord] = []
     for tid in sorted(candidates_by_target):
-        ranked = sorted(
-            candidates_by_target[tid],
-            key=lambda c: (-c.composite_gen_score, c.candidate_id),
-        )
-        if cfg.max_candidates_per_target is not None:
-            ranked = ranked[: cfg.max_candidates_per_target]
+        pool = candidates_by_target[tid]
+        if cfg.max_candidates_per_target is None or len(pool) <= cfg.max_candidates_per_target:
+            ranked = sorted(pool, key=lambda c: (-c.composite_gen_score, c.candidate_id))
+        else:
+            # Stratify round-robin across positive design conformers with a soft per-scaffold
+            # cap on the primary pass so no single scaffold monopolizes a conformer basin.
+            by_conf: dict[str, list[DesignedCandidateRecord]] = {}
+            for cand in pool:
+                by_conf.setdefault(cand.design_conformer_id, []).append(cand)
+            conf_queues = {
+                cid: sorted(items, key=lambda c: (-c.composite_gen_score, c.candidate_id))
+                for cid, items in by_conf.items()
+            }
+            conf_order = sorted(conf_queues)
+            chosen: list[DesignedCandidateRecord] = []
+            chosen_ids: set[str] = set()
+            scaf_counts: dict[str, int] = {}
+            for enforce_scaf_cap in (True, False):
+                if len(chosen) >= cfg.max_candidates_per_target:
+                    break
+                cursors = dict.fromkeys(conf_order, 0)
+                while len(chosen) < cfg.max_candidates_per_target:
+                    progressed = False
+                    for cid in conf_order:
+                        if len(chosen) >= cfg.max_candidates_per_target:
+                            break
+                        q = conf_queues[cid]
+                        idx = cursors[cid]
+                        while idx < len(q):
+                            cand = q[idx]
+                            idx += 1
+                            if cand.candidate_id in chosen_ids:
+                                continue
+                            if (
+                                enforce_scaf_cap
+                                and cfg.max_per_scaffold is not None
+                                and scaf_counts.get(cand.scaffold_id, 0) >= cfg.max_per_scaffold
+                            ):
+                                continue
+                            chosen.append(cand)
+                            chosen_ids.add(cand.candidate_id)
+                            scaf_counts[cand.scaffold_id] = (
+                                scaf_counts.get(cand.scaffold_id, 0) + 1
+                            )
+                            progressed = True
+                            break
+                        cursors[cid] = idx
+                    if not progressed:
+                        break
+            ranked = sorted(chosen, key=lambda c: (-c.composite_gen_score, c.candidate_id))
         all_candidates.extend(ranked)
 
     designed_csv = write_records_csv(
@@ -2137,6 +2233,11 @@ def run_contrastive_design_pipeline(
         "physics_is_proxy": active_phys.is_proxy,
         "repertoire_prior": active_prior.name,
         "repertoire_prior_is_fallback": active_prior.is_fallback,
+        "effective_weights": {
+            "w_mpnn": cfg.w_mpnn,
+            "w_hermes": 0.0 if (cfg.zero_proxy_weights and active_phys.is_proxy) else cfg.w_hermes,
+            "w_pgen": 0.0 if (cfg.zero_proxy_weights and active_prior.is_fallback) else cfg.w_pgen,
+        },
         "n_scaffolds_processed": len(filtered_scaffolds),
         "n_candidates_total": len(all_candidates),
         "n_candidates_per_target": per_target_counts,

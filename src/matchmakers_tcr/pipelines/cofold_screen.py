@@ -689,16 +689,66 @@ def prepare_cofold_jobs(
         if eng not in SUPPORTED_ENGINES:
             raise ValueError(f"Unknown engine {eng!r}; expected subset of {SUPPORTED_ENGINES}.")
 
-    # Optionally cap candidates per target while keeping top composite_gen_score first.
+    # Optionally cap candidates per target, stratified round-robin across design_conformer_id
+    # with a soft cap of 2 candidates per scaffold_id on the primary pass and clean backfill.
     by_target: dict[str, list[DesignedCandidateRecord]] = {}
     for cand in candidates:
         by_target.setdefault(cand.target_id, []).append(cand)
     selected: list[DesignedCandidateRecord] = []
     for group in by_target.values():
-        ordered = sorted(group, key=lambda c: (-c.composite_gen_score, c.candidate_id))
-        if max_candidates_per_target is not None:
-            ordered = ordered[:max_candidates_per_target]
-        selected.extend(ordered)
+        if max_candidates_per_target is None:
+            selected.extend(
+                sorted(group, key=lambda c: (-c.composite_gen_score, c.candidate_id))
+            )
+            continue
+
+        by_conf: dict[str, list[DesignedCandidateRecord]] = {}
+        for cand in group:
+            by_conf.setdefault(cand.design_conformer_id, []).append(cand)
+        conf_keys = sorted(by_conf.keys())
+        for conf_id in conf_keys:
+            by_conf[conf_id].sort(key=lambda c: (-c.composite_gen_score, c.candidate_id))
+
+        picked: list[DesignedCandidateRecord] = []
+        picked_ids: set[str] = set()
+        scaffold_counts: Counter[str] = Counter()
+
+        # Primary pass: round-robin across conformers with soft cap of 2 per scaffold_id.
+        while len(picked) < max_candidates_per_target:
+            made_progress = False
+            for conf_id in conf_keys:
+                if len(picked) >= max_candidates_per_target:
+                    break
+                for cand in by_conf[conf_id]:
+                    if cand.candidate_id in picked_ids:
+                        continue
+                    if scaffold_counts[cand.scaffold_id] >= 2:
+                        continue
+                    picked.append(cand)
+                    picked_ids.add(cand.candidate_id)
+                    scaffold_counts[cand.scaffold_id] += 1
+                    made_progress = True
+                    break
+            if not made_progress:
+                break
+
+        # Backfill pass: fill remaining slots round-robin without scaffold cap.
+        while len(picked) < max_candidates_per_target:
+            made_progress = False
+            for conf_id in conf_keys:
+                if len(picked) >= max_candidates_per_target:
+                    break
+                for cand in by_conf[conf_id]:
+                    if cand.candidate_id in picked_ids:
+                        continue
+                    picked.append(cand)
+                    picked_ids.add(cand.candidate_id)
+                    made_progress = True
+                    break
+            if not made_progress:
+                break
+
+        selected.extend(picked)
 
     # Identify finalist IDs for optional 7x all-conformer template co-folding.
     template_finalists: set[str] = set()
@@ -1228,7 +1278,9 @@ def assign_induced_fit_conformer(
         if conformer_paths and conf.conformer_id in conformer_paths:
             ref_path = Path(conformer_paths[conf.conformer_id])
         else:
-            ref_path = t_dir / Path(conf.modal_path).name
+            conf_name = Path(conf.modal_path).name
+            nested_path = t_dir / target_spec.target_id / conf_name
+            ref_path = nested_path if nested_path.is_file() else (t_dir / conf_name)
         if not ref_path.is_file():
             continue
 
@@ -1759,7 +1811,7 @@ def score_completed_jobs(
                 t_root,
                 candidate_id=job.candidate_id,
                 eval_stage="cofold_induced_fit",
-                include_wt=False,
+                include_wt=True,
                 cofold_iptm=metrics.get("iptm"),
                 cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
             )

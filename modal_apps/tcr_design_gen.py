@@ -52,15 +52,20 @@ tcr_design_image = with_matchmakers_context(
     .apt_install("git", "wget", "curl", "ca-certificates")
     .pip_install(
         "torch",
-        "numpy",
+        "numpy>=1.26,<2",
         "gemmi",
         "biopython",
         "pyyaml",
         "scipy",
-        "olga",
+        "prody",
+        "ml-collections",
+        "dm-tree",
+        "setuptools",
     )
     .run_commands(
         f"git clone --depth 1 https://github.com/dauparas/LigandMPNN.git {LIGANDMPNN_REPO_DIR}",
+        # Optional olga install (non-fatal on Python 3.12).
+        "pip install --no-cache-dir olga || echo '[warn] optional olga install skipped'",
         # Optional StatPhysBio/hermes installation (non-fatal so LigandMPNN image always builds).
         "pip install --no-cache-dir git+https://github.com/StatPhysBio/hermes.git || "
         "echo '[warn] optional hermes install skipped; proxy fallback will be used.'",
@@ -163,14 +168,14 @@ def _rebase_scaffold_paths(scaffolds: list[Any], base_dir: Path) -> list[Any]:
     cpu=4.0,
     memory=16384,
     volumes=standard_volumes(),
-    timeout=3600,
+    timeout=1800,
 )
 def run_contrastive_design_remote(
     run_name: str,
     scaffolds_csv: str,
     targets: list[str] | None = None,
     backend: str = "ligandmpnn",
-    checkpoint_name: str = "ligandmpnn_v_48_020.pt",
+    checkpoint_name: str = "ligandmpnn_v_32_020_25.pt",
     n_samples_per_scaffold: int | None = None,
     lambda_wt: float | None = None,
     lambda_mhc: float | None = None,
@@ -226,7 +231,7 @@ def run_contrastive_design_remote(
             smoke_cap if eff_max_per_target is None else min(eff_max_per_target, smoke_cap)
         )
         if n_samples_per_scaffold is None:
-            eff_n_samples = min(eff_n_samples, 10)
+            eff_n_samples = min(eff_n_samples, 15)
 
     if_scorer: InverseFoldingScorer
     if backend == "mock":
@@ -355,7 +360,7 @@ def main(
         payload["designed_candidates_text"], encoding="utf-8"
     )
     if payload["all_conformer_scores_text"] is not None:
-        (mirror_dir / "all_conformer_scores.csv").write_text(
+        (mirror_dir / "gen_all_conformer_scores.csv").write_text(
             payload["all_conformer_scores_text"], encoding="utf-8"
         )
     (mirror_dir / "contrastive_design_summary.json").write_text(
