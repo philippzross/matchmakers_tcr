@@ -3343,3 +3343,540 @@ def test_extract_pep_tcr_pair_iptm_parity_with_stage3b_decoy_artifact() -> None:
     assert got == pytest.approx(expected, abs=1e-4)
     assert got == 0.9215
 
+
+# ---------------------------------------------------------------------------
+# Step 3: Protenix MSA fail-fast guard, -e 5, token_pair_pae, V-gene A3M cache
+# ---------------------------------------------------------------------------
+
+
+def test_build_protenix_cli_command_defaults_and_fail_fast() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import build_protenix_cli_command
+
+    cmd_default = build_protenix_cli_command("in.json", "out")
+    assert cmd_default[:2] == ["protenix", "pred"]
+    assert cmd_default[cmd_default.index("-e") + 1] == "5"
+    assert cmd_default[cmd_default.index("--need_atom_confidence") + 1] == "true"
+    assert cmd_default[cmd_default.index("--use_msa") + 1] == "true"
+
+    # Fail-fast on non-ESM checkpoint with use_msa=False
+    with pytest.raises(ValueError, match="non-ESM Protenix checkpoint"):
+        build_protenix_cli_command(
+            "in.json", "out", model_name="protenix_base_default_v1.0.0", use_msa=False
+        )
+
+    # ESM checkpoint allowed with use_msa=False
+    cmd_esm = build_protenix_cli_command(
+        "in.json", "out", model_name="protenix_base_esm_v1.0.0", use_msa=False
+    )
+    assert cmd_esm[cmd_esm.index("--use_msa") + 1] == "false"
+
+    # Explicit unsafe override allowed
+    cmd_override = build_protenix_cli_command(
+        "in.json",
+        "out",
+        model_name="protenix_base_default_v1.0.0",
+        use_msa=False,
+        allow_unsafe_single_seq=True,
+    )
+    assert cmd_override[cmd_override.index("--use_msa") + 1] == "false"
+
+    # need_atom_confidence=False omits flag
+    cmd_no_ac = build_protenix_cli_command("in.json", "out", need_atom_confidence=False)
+    assert "--need_atom_confidence" not in cmd_no_ac
+
+
+def test_msa_cache_parse_pad_and_build_local(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.msa_cache import (
+        aligned_col_count,
+        build_candidate_msa_cache,
+        parse_a3m_text,
+        safe_gene_name,
+        write_padded_candidate_a3m,
+    )
+
+    assert safe_gene_name("TRAV14/DV4*01") == "TRAV14_DV4_01"
+
+    raw_a3m = "#comment line\n\x00>query\nACDEf gH\n\n#another comment\n>hit1\nAC-E xG H\x00\n"
+    recs = parse_a3m_text(raw_a3m)
+    assert recs == [(">query", "ACDEfgH"), (">hit1", "AC-ExGH")]
+    assert aligned_col_count(recs[0][1]) == 5
+    assert aligned_col_count(recs[1][1]) == 6
+
+    # Exact-length padding from V-gene hits
+    v_seq = "MQRSP"
+    hit1 = "MQRaSP"  # 5 aligned cols + 1 lowercase insertion
+    hit2 = "MQ-SP"
+    assembled = "MQRSPCDR3JEND"
+    out_u = tmp_path / "cand_alpha_unpaired.a3m"
+    out_p = tmp_path / "cand_alpha_paired.a3m"
+    info = write_padded_candidate_a3m(
+        [(">query", v_seq), (">hit1", hit1), (">hit2", hit2)],
+        len(v_seq),
+        assembled,
+        out_u,
+        out_p,
+        max_hits=2,  # query + 1 hit
+    )
+    assert info == {
+        "n_unpaired": 2,
+        "n_paired": 1,
+        "seq_len": len(assembled),
+        "v_len": 5,
+        "pad_len": len(assembled) - 5,
+    }
+    padded_recs = parse_a3m_text(out_u.read_text(encoding="utf-8"))
+    assert len(padded_recs) == 2
+    assert padded_recs[0][1] == assembled
+    assert padded_recs[1][1] == hit1 + "-" * (len(assembled) - 5)
+    assert all(aligned_col_count(s) == len(assembled) for _, s in padded_recs)
+    assert out_p.read_text(encoding="utf-8") == f">query\n{assembled}\n"
+
+    # Bad V-gene hit length rejected
+    with pytest.raises(ValueError, match="column mismatch"):
+        write_padded_candidate_a3m(
+            [(">query", v_seq), (">bad", "MQR")],
+            len(v_seq),
+            assembled,
+            tmp_path / "bad_u.a3m",
+            tmp_path / "bad_p.a3m",
+        )
+
+    # Full local build_candidate_msa_cache without network
+    ref = load_reference()
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_msa_1",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV14/DV4",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+    msa_dir = tmp_path / "msa_cache"
+    v_dir = msa_dir / "v_genes"
+    v_dir.mkdir(parents=True)
+    (msa_dir / "heavy_unpaired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "heavy_paired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "b2m_unpaired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "b2m_paired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n", encoding="utf-8"
+    )
+    va_seq = ref.trav[cand.V_alpha]
+    vb_seq = ref.trbv[cand.V_beta]
+    (v_dir / f"{safe_gene_name(cand.V_alpha)}_unpaired.a3m").write_text(
+        f">query\n{va_seq}\n>h1\n{va_seq}\n", encoding="utf-8"
+    )
+    (v_dir / f"{safe_gene_name(cand.V_beta)}_unpaired.a3m").write_text(
+        f">query\n{vb_seq}\n>h1\n{vb_seq}\n", encoding="utf-8"
+    )
+    summary = build_candidate_msa_cache([cand], manifest, msa_dir, ref=ref, fetch_missing=False)
+    assert summary["n_candidates"] == 1
+    assert summary["n_trav_genes"] == 1
+    assert summary["n_trbv_genes"] == 1
+    assert (msa_dir / "msa_depth_summary.json").is_file()
+    assert (msa_dir / "peptides" / "YLSGLNYLV.a3m").is_file()
+    assert (msa_dir / "peptides" / "YLSGLNNLV.a3m").is_file()
+    alpha_var = assemble_alpha(
+        cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, ref, include_constant=False
+    )
+    beta_var = assemble_beta(
+        cand.V_beta, cand.CDR3_beta, cand.J_beta, ref, include_constant=False
+    )
+    a_recs = parse_a3m_text(
+        (msa_dir / "chains" / f"{cand.candidate_id}_alpha_unpaired.a3m").read_text(encoding="utf-8")
+    )
+    b_recs = parse_a3m_text(
+        (msa_dir / "chains" / f"{cand.candidate_id}_beta_unpaired.a3m").read_text(encoding="utf-8")
+    )
+    assert len(a_recs) == 2 and all(aligned_col_count(s) == len(alpha_var) for _, s in a_recs)
+    assert len(b_recs) == 2 and all(aligned_col_count(s) == len(beta_var) for _, s in b_recs)
+
+
+def test_prepare_cofold_jobs_protenix_msa_guard_and_auto_padding(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.cofold_screen import prepare_cofold_jobs
+    from matchmakers_tcr.pipelines.msa_cache import (
+        aligned_col_count,
+        parse_a3m_text,
+        safe_gene_name,
+    )
+
+    ref = load_reference()
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_px_guard",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+
+    # 1. Fail-fast when msa_dir is omitted for non-ESM Protenix
+    with pytest.raises(ValueError, match="Missing required Protenix unpaired A3M"):
+        prepare_cofold_jobs(
+            [cand],
+            manifest,
+            tmp_path / "fail_no_msa",
+            ref=ref,
+            engines=("protenix",),
+            include_decoys=False,
+        )
+
+    # 2. Explicit unsafe override or ESM checkpoint bypasses guard
+    jobs_override = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        tmp_path / "override_ok",
+        ref=ref,
+        engines=("protenix",),
+        include_decoys=False,
+        allow_unsafe_protenix_single_seq=True,
+    )
+    assert len(jobs_override) == 2
+
+    jobs_esm = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        tmp_path / "esm_ok",
+        ref=ref,
+        engines=("protenix",),
+        include_decoys=False,
+        protenix_model="protenix_base_esm_v1.0.0",
+    )
+    assert len(jobs_esm) == 2
+
+    # 3. Core MSAs + v_genes/ auto-pads exact candidate-length A3Ms under chains/
+    msa_dir = tmp_path / "msa"
+    v_dir = msa_dir / "v_genes"
+    v_dir.mkdir(parents=True)
+    (msa_dir / "heavy_unpaired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "heavy_paired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "b2m_unpaired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "b2m_paired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n", encoding="utf-8"
+    )
+
+    # Missing v_genes fails fast
+    with pytest.raises(ValueError, match="c_px_guard alpha"):
+        prepare_cofold_jobs(
+            [cand],
+            manifest,
+            tmp_path / "fail_no_vgene",
+            ref=ref,
+            engines=("protenix",),
+            include_decoys=False,
+            msa_dir=msa_dir,
+        )
+
+    va_seq = ref.trav[cand.V_alpha]
+    vb_seq = ref.trbv[cand.V_beta]
+    (v_dir / f"{safe_gene_name(cand.V_alpha)}_unpaired.a3m").write_text(
+        f">query\n{va_seq}\n>hit_a\n{va_seq}\n", encoding="utf-8"
+    )
+    (v_dir / f"{safe_gene_name(cand.V_beta)}_unpaired.a3m").write_text(
+        f">query\n{vb_seq}\n>hit_b\n{vb_seq}\n", encoding="utf-8"
+    )
+
+    jobs_padded = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        tmp_path / "padded_ok",
+        ref=ref,
+        engines=("protenix",),
+        include_decoys=False,
+        msa_dir=msa_dir,
+    )
+    assert len(jobs_padded) == 2
+    au_path = msa_dir / "chains" / f"{cand.candidate_id}_alpha_unpaired.a3m"
+    bu_path = msa_dir / "chains" / f"{cand.candidate_id}_beta_unpaired.a3m"
+    assert au_path.is_file() and bu_path.is_file()
+
+    alpha_var = assemble_alpha(
+        cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, ref, include_constant=False
+    )
+    beta_var = assemble_beta(
+        cand.V_beta, cand.CDR3_beta, cand.J_beta, ref, include_constant=False
+    )
+    a_recs = parse_a3m_text(au_path.read_text(encoding="utf-8"))
+    b_recs = parse_a3m_text(bu_path.read_text(encoding="utf-8"))
+    assert len(a_recs) == 2 and all(aligned_col_count(s) == len(alpha_var) for _, s in a_recs)
+    assert len(b_recs) == 2 and all(aligned_col_count(s) == len(beta_var) for _, s in b_recs)
+
+    job_payload = json.loads(Path(jobs_padded[0].input_path).read_text(encoding="utf-8"))[0]
+    chains_by_id = {c["proteinChain"]["id"][0]: c["proteinChain"] for c in job_payload["sequences"]}
+    assert chains_by_id["D"]["unpairedMsaPath"] == str(au_path)
+    assert chains_by_id["E"]["unpairedMsaPath"] == str(bu_path)
+
+
+def test_protenix_token_pair_pae_and_evaluate_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        _load_pae_matrix,
+        evaluate_cofold_pair,
+        extract_cdr3_pep_ipae,
+        extract_protenix_pae_to_npz,
+    )
+
+    n = 19
+    mat = [[12.0 for _ in range(n)] for _ in range(n)]
+    for p in (6, 7, 8):
+        for a in (10, 11):
+            mat[p][a] = 2.0
+            mat[a][p] = 4.0
+        for b in (16, 17):
+            mat[p][b] = 5.0
+            mat[b][p] = 7.0
+    fd_json = tmp_path / "cand_full_data_sample_0.json"
+    fd_json.write_text(json.dumps({"token_pair_pae": mat}), encoding="utf-8")
+
+    # Pure-Python _load_pae_matrix + extract_cdr3_pep_ipae
+    assert _load_pae_matrix(fd_json) == mat
+    ipae = extract_cdr3_pep_ipae(
+        fd_json,
+        {"A": 4, "B": 2, "C": 3, "D": 5, "E": 5},
+        (1, 3),
+        (2, 4),
+    )
+    assert ipae["cdr3a_pep_ipae"] == pytest.approx(3.0)
+    assert ipae["cdr3b_pep_ipae"] == pytest.approx(6.0)
+    assert ipae["cdr3_pep_ipae"] == pytest.approx(4.5)
+
+    # extract_protenix_pae_to_npz with lightweight numpy stub (no numpy installed in local VM)
+    saved: dict[str, Any] = {}
+    fake_np = types.ModuleType("numpy")
+    fake_np.float32 = "float32"  # type: ignore[attr-defined]
+    fake_np.asarray = lambda data, dtype=None: {"data": data, "dtype": dtype}  # type: ignore[attr-defined]
+
+    def _fake_savez(dest: Path, **kwargs: Any) -> None:
+        saved["dest"] = Path(dest)
+        saved["kwargs"] = kwargs
+        Path(dest).write_bytes(b"NPZ")
+
+    fake_np.savez_compressed = _fake_savez  # type: ignore[attr-defined]
+    dest_npz = tmp_path / "out" / "pae_cand.npz"
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "numpy", fake_np)
+        out = extract_protenix_pae_to_npz(fd_json, dest_npz)
+    assert out == dest_npz
+    assert dest_npz.is_file()
+    assert saved["kwargs"]["pae"] == {"data": mat, "dtype": "float32"}
+
+    # Missing key returns None
+    bad_json = tmp_path / "bad_full_data.json"
+    bad_json.write_text(json.dumps({"other": 1}), encoding="utf-8")
+    assert extract_protenix_pae_to_npz(bad_json, tmp_path / "none.npz") is None
+
+    # evaluate_cofold_pair populates protenix_wt_iptm, protenix_delta_iptm, geom_pass, tier0
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_ptx_eval",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+    ev_t0 = evaluate_cofold_pair(
+        cand,
+        {"iptm": 0.85, "cdr3_pep_ipae": 3.0},
+        protenix_target_metrics={
+            "iptm": 0.84,
+            "cdr3_pep_ipae": 3.2,
+            "crossing_angle_deg": 60.0,
+            "incident_angle_deg": 10.0,
+            "canonical_polarity": True,
+            "pep_contact_fraction": 0.35,
+            "tcr_com_x_A": 5.0,
+            "tcr_com_z_A": 22.0,
+        },
+        protenix_wt_metrics={"iptm": 0.54, "cdr3_pep_ipae": 7.2},
+        gates=manifest.geometry_gates,
+    )
+    assert ev_t0.protenix_wt_iptm == pytest.approx(0.54)
+    assert ev_t0.protenix_delta_iptm == pytest.approx(0.30)
+    assert ev_t0.protenix_delta_ipae == pytest.approx(4.0)
+    assert ev_t0.protenix_geom_pass is True
+    assert ev_t0.protenix_tier0 is True
+
+    ev_fail_geom = evaluate_cofold_pair(
+        cand,
+        {"iptm": 0.85, "cdr3_pep_ipae": 3.0},
+        protenix_target_metrics={
+            "iptm": 0.84,
+            "cdr3_pep_ipae": 3.2,
+            "canonical_polarity": False,
+        },
+        protenix_wt_metrics={"iptm": 0.54, "cdr3_pep_ipae": 7.2},
+        gates=manifest.geometry_gates,
+    )
+    assert ev_fail_geom.protenix_geom_pass is False
+    assert ev_fail_geom.protenix_tier0 is False
+
+    ev_no_geom = evaluate_cofold_pair(
+        cand,
+        {"iptm": 0.85, "cdr3_pep_ipae": 3.0},
+        protenix_target_metrics={"iptm": 0.84, "cdr3_pep_ipae": 3.2},
+        protenix_wt_metrics={"iptm": 0.54, "cdr3_pep_ipae": 7.2},
+        gates=manifest.geometry_gates,
+    )
+    assert ev_no_geom.protenix_geom_pass is None
+    assert ev_no_geom.protenix_tier0 is None
+
+
+def test_run_cofold_screen_protenix_chunked_dry_run_and_exec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+    import types
+
+    mod = _load_script_module("scripts/run_cofold_screen.py", "run_cofold_screen_protenix_mod")
+    out_dir = tmp_path / "run_px"
+    inputs_dir = out_dir / "inputs" / "protenix"
+    inputs_dir.mkdir(parents=True)
+
+    jobs_payload = []
+    for i in range(3):
+        jid = f"px_{i:02d}__target__protenix"
+        inp = inputs_dir / f"{jid}.json"
+        inp.write_text(json.dumps([{"name": jid, "sequences": []}]), encoding="utf-8")
+        jobs_payload.append(
+            {
+                "job_id": jid,
+                "candidate_id": f"px_{i:02d}",
+                "target_id": "YLS",
+                "condition": "target",
+                "conformer_id": "YLS_MD0",
+                "is_wt": False,
+                "peptide": "YLSGLNYLV",
+                "engine": "protenix",
+                "method": None,
+                "groove_only": False,
+                "include_b2m": True,
+                "template_cif_path": None,
+                "input_path": str(inp),
+                "cdr3_alpha_range": [90, 102],
+                "cdr3_beta_range": [92, 105],
+                "chain_lengths": {"A": 275, "B": 99, "C": 9, "D": 115, "E": 116},
+            }
+        )
+    (out_dir / "cofold_jobs.json").write_text(json.dumps(jobs_payload), encoding="utf-8")
+
+    # 1. Dry-run CLI returns planned_protenix_chunks with -e 5 and --need_atom_confidence true
+    rc = mod.main(
+        [
+            "--mode",
+            "run-local",
+            "--out-dir",
+            str(out_dir),
+            "--engines",
+            "protenix",
+            "--protenix-chunk-size",
+            "2",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["n_protenix_chunks"] == 2
+    assert payload["protenix_n_samples"] == 5
+    planned = payload["planned_protenix_chunks"]
+    assert len(planned) == 2
+    assert planned[0]["n_jobs"] == 2
+    assert planned[1]["n_jobs"] == 1
+    cmd0 = planned[0]["cmd"]
+    assert cmd0[cmd0.index("-e") + 1] == "5"
+    assert cmd0[cmd0.index("--need_atom_confidence") + 1] == "true"
+
+    # 2. Execution copies sample_0 CIF + summary JSON, extracts PAE .npz, writes checkpoints
+    extracted_calls: list[tuple[Path, Path]] = []
+
+    def _fake_extract(src: Path, dst: Path) -> Path:
+        extracted_calls.append((Path(src), Path(dst)))
+        Path(dst).write_bytes(b"NPZ")
+        return Path(dst)
+
+    def _fake_subproc_run(cmd: list[str], **kwargs: Any) -> Any:
+        in_json = Path(cmd[cmd.index("-i") + 1])
+        chunk_out = Path(cmd[cmd.index("-o") + 1])
+        seed = cmd[cmd.index("-s") + 1]
+        batch = json.loads(in_json.read_text(encoding="utf-8"))
+        for obj in batch:
+            jid = obj["name"]
+            pdir = chunk_out / jid / f"seed_{seed}" / "predictions"
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / f"{jid}_sample_0.cif").write_text("data_px\n", encoding="utf-8")
+            (pdir / f"{jid}_summary_confidence_sample_0.json").write_text(
+                '{"iptm": 0.85}', encoding="utf-8"
+            )
+            (pdir / f"{jid}_full_data_sample_0.json").write_text(
+                '{"token_pair_pae": [[1.0]]}', encoding="utf-8"
+            )
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mod, "extract_protenix_pae_to_npz", _fake_extract)
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+
+    rc_exec = mod.main(
+        [
+            "--mode",
+            "run-local",
+            "--out-dir",
+            str(out_dir),
+            "--engines",
+            "protenix",
+            "--protenix-chunk-size",
+            "2",
+        ]
+    )
+    assert rc_exec == 0
+    exec_out = json.loads(capsys.readouterr().out)
+    assert exec_out["completed"] == 3
+    assert len(extracted_calls) == 3
+    for i in range(3):
+        jid = f"px_{i:02d}__target__protenix"
+        res_dir = out_dir / "results" / "protenix" / jid
+        assert (res_dir / f"{jid}_sample_0.cif").is_file()
+        assert (res_dir / f"{jid}_summary_confidence_sample_0.json").is_file()
+        assert (res_dir / f"pae_{jid}.npz").is_file()
+        assert (out_dir / "checkpoints" / "protenix" / f"{jid}.done.json").is_file()
+
+

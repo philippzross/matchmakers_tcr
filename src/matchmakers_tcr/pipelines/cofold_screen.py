@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+from matchmakers_tcr.pipelines.msa_cache import (
+    parse_a3m_text,
+    safe_gene_name,
+    write_padded_candidate_a3m,
+)
 from matchmakers_tcr.pipelines.schemas import (
     ALL_CONFORMER_SCORE_COLUMNS,
     CHAIN_B2M,
@@ -581,11 +586,26 @@ def build_protenix_cli_command(
     *,
     model_name: str = "protenix_base_default_v1.0.0",
     seeds: Sequence[int] = (101,),
-    n_sample: int = 1,
+    n_sample: int = 5,
     use_msa: bool = True,
+    need_atom_confidence: bool = True,
+    allow_unsafe_single_seq: bool = False,
 ) -> list[str]:
-    """Construct a `protenix pred` CLI command matching `modal_apps/ensemble_protenix.py`."""
-    return [
+    """Construct a `protenix pred` CLI command matching `modal_apps/ensemble_protenix.py`.
+
+    Raises ValueError if `use_msa=False` with a non-ESM checkpoint unless
+    `allow_unsafe_single_seq=True`, because non-ESM checkpoints fail to fold
+    5-chain TCR-pMHC complexes without MSAs (ipTM ~0.18).
+    """
+    if not use_msa and "esm" not in model_name.lower() and not allow_unsafe_single_seq:
+        raise ValueError(
+            f"Refusing to run non-ESM Protenix checkpoint {model_name!r} with use_msa=False: "
+            "non-ESM Protenix checkpoints (`protenix_base_default_v1.0.0`) fail to fold "
+            "5-chain TCR-pMHC complexes without MSAs (ipTM ~0.18). "
+            "Provide cached MSAs with `use_msa=True`, select an ESM checkpoint "
+            "(e.g. `protenix_base_esm_v1.0.0`), or pass `allow_unsafe_single_seq=True`."
+        )
+    cmd = [
         "protenix",
         "pred",
         "-i",
@@ -609,6 +629,9 @@ def build_protenix_cli_command(
         "--triatt_kernel",
         "cuequivariance",
     ]
+    if need_atom_confidence:
+        cmd.extend(["--need_atom_confidence", "true"])
+    return cmd
 
 
 def build_v_gene_msa_cache_plan(
@@ -712,6 +735,8 @@ def prepare_cofold_jobs(
     template_top_k: int = 20,
     max_candidates_per_target: int | None = None,
     use_msa_server: bool = False,
+    protenix_model: str = "protenix_base_default_v1.0.0",
+    allow_unsafe_protenix_single_seq: bool = False,
 ) -> list[CofoldJobSpec]:
     """Generate paired (Target, WT, optional decoys, optional 7x template) co-fold job inputs."""
     reference = ref or load_reference()
@@ -800,8 +825,33 @@ def prepare_cofold_jobs(
     b2m_u_a3m = _find_cached_msa(msa_root, ("b2m_unpaired.a3m",))
     b2m_p_a3m = _find_cached_msa(msa_root, ("b2m_paired.a3m",))
 
-    def _safe_gene(g: str) -> str:
-        return g.replace("/", "_").replace("*", "_")
+    include_b2m = not groove_only
+    require_protenix_msa = (
+        "protenix" in engines
+        and not use_msa_server
+        and "esm" not in protenix_model.lower()
+        and not allow_unsafe_protenix_single_seq
+    )
+
+    def _raise_missing_protenix_msa(missing_items: Sequence[str]) -> None:
+        raise ValueError(
+            f"Missing required Protenix unpaired A3M MSA(s) for non-ESM model "
+            f"{protenix_model!r}: {', '.join(missing_items)}. "
+            "Non-ESM Protenix checkpoints (`protenix_base_default_v1.0.0`) fail to fold "
+            "5-chain TCR-pMHC complexes without MSAs (ipTM ~0.18). "
+            "Pass `--msa-dir` with cached A3Ms, run with `--build-msa-cache --fetch-missing-msas`, "
+            "select an ESM model (e.g. `protenix_base_esm_v1.0.0`), or pass "
+            "`--allow-unsafe-protenix-single-seq` to override."
+        )
+
+    if require_protenix_msa:
+        missing_core: list[str] = []
+        if hla_u_a3m is None:
+            missing_core.append("heavy_unpaired.a3m")
+        if include_b2m and b2m_u_a3m is None:
+            missing_core.append("b2m_unpaired.a3m")
+        if missing_core:
+            _raise_missing_protenix_msa(missing_core)
 
     pep_msa_dir = inputs_root / "peptide_a3m"
     if "protenix" in engines:
@@ -809,7 +859,6 @@ def prepare_cofold_jobs(
 
     jobs: list[CofoldJobSpec] = []
     protenix_batch_payloads: list[dict[str, Any]] = []
-    include_b2m = not groove_only
     n_heavy = HLA_GROOVE_MAX_RESIDUE if groove_only else len(manifest.hla_a0201_heavy_seq)
     n_b2m = 0 if groove_only else len(manifest.human_b2m_seq)
 
@@ -847,14 +896,58 @@ def prepare_cofold_jobs(
                     )
                 )
 
-        va_safe = _safe_gene(cand.V_alpha)
-        vb_safe = _safe_gene(cand.V_beta)
+        va_safe = safe_gene_name(cand.V_alpha)
+        vb_safe = safe_gene_name(cand.V_beta)
         va_csv = _find_cached_msa(msa_root, (f"v_genes/{va_safe}.csv",))
         vb_csv = _find_cached_msa(msa_root, (f"v_genes/{vb_safe}.csv",))
         va_u = _find_cached_msa(msa_root, (f"v_genes/{va_safe}_unpaired.a3m",))
-        va_p = _find_cached_msa(msa_root, (f"v_genes/{va_safe}_paired.a3m",))
         vb_u = _find_cached_msa(msa_root, (f"v_genes/{vb_safe}_unpaired.a3m",))
-        vb_p = _find_cached_msa(msa_root, (f"v_genes/{vb_safe}_paired.a3m",))
+
+        cand_au = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_alpha_unpaired.a3m",))
+        cand_ap = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_alpha_paired.a3m",))
+        cand_bu = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_beta_unpaired.a3m",))
+        cand_bp = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_beta_paired.a3m",))
+
+        if msa_root is not None and "protenix" in engines:
+            if cand_au is None and va_u is not None:
+                v_recs = parse_a3m_text(va_u.read_text(encoding="utf-8"))
+                alpha_var = assemble_alpha(
+                    cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, reference, include_constant=False
+                )
+                target_au = msa_root / "chains" / f"{cand.candidate_id}_alpha_unpaired.a3m"
+                target_ap = msa_root / "chains" / f"{cand.candidate_id}_alpha_paired.a3m"
+                write_padded_candidate_a3m(
+                    v_recs,
+                    len(reference.trav[cand.V_alpha]),
+                    alpha_var,
+                    target_au,
+                    target_ap,
+                )
+                cand_au, cand_ap = target_au, target_ap
+            if cand_bu is None and vb_u is not None:
+                v_recs = parse_a3m_text(vb_u.read_text(encoding="utf-8"))
+                beta_var = assemble_beta(
+                    cand.V_beta, cand.CDR3_beta, cand.J_beta, reference, include_constant=False
+                )
+                target_bu = msa_root / "chains" / f"{cand.candidate_id}_beta_unpaired.a3m"
+                target_bp = msa_root / "chains" / f"{cand.candidate_id}_beta_paired.a3m"
+                write_padded_candidate_a3m(
+                    v_recs,
+                    len(reference.trbv[cand.V_beta]),
+                    beta_var,
+                    target_bu,
+                    target_bp,
+                )
+                cand_bu, cand_bp = target_bu, target_bp
+
+        if require_protenix_msa:
+            missing_cand: list[str] = []
+            if cand_au is None:
+                missing_cand.append(f"{cand.candidate_id} alpha ({cand.V_alpha})")
+            if cand_bu is None:
+                missing_cand.append(f"{cand.candidate_id} beta ({cand.V_beta})")
+            if missing_cand:
+                _raise_missing_protenix_msa(missing_cand)
 
         for cond, conf_id, is_wt, pep, tmpl_cif in conditions:
             cond_slug = cond.replace(":", "_")
@@ -922,10 +1015,10 @@ def prepare_cofold_jobs(
                         b2m_unpaired_msa_path=b2m_u_a3m,
                         b2m_paired_msa_path=b2m_p_a3m,
                         peptide_msa_path=pep_a3m,
-                        alpha_unpaired_msa_path=va_u,
-                        alpha_paired_msa_path=va_p,
-                        beta_unpaired_msa_path=vb_u,
-                        beta_paired_msa_path=vb_p,
+                        alpha_unpaired_msa_path=cand_au,
+                        alpha_paired_msa_path=cand_ap,
+                        beta_unpaired_msa_path=cand_bu,
+                        beta_paired_msa_path=cand_bp,
                     )
                     protenix_batch_payloads.append(job_json)
                     job_json_path = eng_dir / f"{job_id}.json"
@@ -984,11 +1077,42 @@ def _load_pae_matrix(pae_source: Any) -> Any:
             return data[key]
         if p.suffix.lower() == ".json":
             loaded = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and "pae" in loaded:
-                return loaded["pae"]
+            if isinstance(loaded, dict):
+                if "token_pair_pae" in loaded:
+                    return loaded["token_pair_pae"]
+                if "pae" in loaded:
+                    return loaded["pae"]
             return loaded
         raise ValueError(f"Unsupported PAE file format: {p}")
     return pae_source
+
+
+def extract_protenix_pae_to_npz(
+    full_data_json: Path | str,
+    dest_npz: Path | str,
+) -> Path | None:
+    """Extract `token_pair_pae` (or `pae`) from Protenix full-data JSON to float32 `.npz`."""
+    src = Path(full_data_json)
+    if not src.is_file():
+        return None
+    loaded = json.loads(src.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        return None
+    key = (
+        "token_pair_pae"
+        if "token_pair_pae" in loaded
+        else ("pae" if "pae" in loaded else None)
+    )
+    if key is None:
+        return None
+
+    import numpy as np  # type: ignore[import-not-found]
+
+    dest = Path(dest_npz)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(loaded[key], dtype=np.float32)
+    np.savez_compressed(dest, pae=arr)
+    return dest
 
 
 def extract_cdr3_pep_ipae(
@@ -1677,6 +1801,14 @@ def evaluate_cofold_pair(
     prot_iptm = (
         _opt_float(protenix_target_metrics.get("iptm")) if protenix_target_metrics else None
     )
+    prot_wt_iptm = (
+        _opt_float(protenix_wt_metrics.get("iptm")) if protenix_wt_metrics else None
+    )
+    prot_delta_iptm = (
+        round(prot_iptm - prot_wt_iptm, 4)
+        if (prot_iptm is not None and prot_wt_iptm is not None)
+        else None
+    )
     prot_t_ipae = (
         _opt_float(protenix_target_metrics.get("cdr3_pep_ipae"))
         if protenix_target_metrics
@@ -1688,6 +1820,51 @@ def evaluate_cofold_pair(
     prot_delta_ipae = (
         round(prot_w_ipae - prot_t_ipae, 4)
         if (prot_w_ipae is not None and prot_t_ipae is not None)
+        else None
+    )
+
+    prot_geom_pass: bool | None = None
+    if protenix_target_metrics and any(
+        protenix_target_metrics.get(k) is not None
+        for k in (
+            "crossing_angle_deg",
+            "incident_angle_deg",
+            "canonical_polarity",
+            "pep_contact_fraction",
+            "tcr_com_x_A",
+            "tcr_com_z_A",
+        )
+    ):
+        prot_geom_rec = EvaluatedCandidateRecord(
+            candidate_id=candidate.candidate_id,
+            target_id=candidate.target_id,
+            Epitope=candidate.Epitope,
+            V_alpha=candidate.V_alpha,
+            V_beta=candidate.V_beta,
+            CDR3_alpha=candidate.CDR3_alpha,
+            CDR3_beta=candidate.CDR3_beta,
+            J_alpha=candidate.J_alpha,
+            J_beta=candidate.J_beta,
+            design_conformer_id=candidate.design_conformer_id,
+            scaffold_id=candidate.scaffold_id,
+            crossing_angle_deg=_opt_float(protenix_target_metrics.get("crossing_angle_deg")),
+            incident_angle_deg=_opt_float(protenix_target_metrics.get("incident_angle_deg")),
+            canonical_polarity=bool(protenix_target_metrics.get("canonical_polarity", True)),
+            pep_contact_fraction=_opt_float(protenix_target_metrics.get("pep_contact_fraction")),
+            tcr_com_x_A=_opt_float(protenix_target_metrics.get("tcr_com_x_A")),
+            tcr_com_z_A=_opt_float(protenix_target_metrics.get("tcr_com_z_A")),
+        )
+        prot_geom_pass, _ = passes_cofold_gates(
+            prot_geom_rec, gates, require_wt_specificity=False
+        )
+
+    prot_tier0: bool | None = (
+        bool(prot_geom_pass and prot_delta_ipae > 0.0 and prot_delta_iptm > 0.0)
+        if (
+            prot_geom_pass is not None
+            and prot_delta_ipae is not None
+            and prot_delta_iptm is not None
+        )
         else None
     )
 
@@ -1736,7 +1913,11 @@ def evaluate_cofold_pair(
         induced_fit_nearest_conformer=target_metrics.get("induced_fit_nearest_conformer"),
         induced_fit_pep_rmsd=_opt_float(target_metrics.get("induced_fit_pep_rmsd")),
         protenix_iptm=prot_iptm,
+        protenix_wt_iptm=prot_wt_iptm,
+        protenix_delta_iptm=prot_delta_iptm,
         protenix_delta_ipae=prot_delta_ipae,
+        protenix_geom_pass=prot_geom_pass,
+        protenix_tier0=prot_tier0,
         final_score=0.0,
         Rank=None,
     )
@@ -2180,7 +2361,11 @@ def score_completed_jobs(
         }
 
         # PAE matrix (optional if unavailable).
-        pae_matches = sorted(job_out.glob("pae_*.npz")) or sorted(job_out.glob("*pae*.json"))
+        pae_matches = (
+            sorted(job_out.glob("pae_*.npz"))
+            or sorted(job_out.glob("*pae*.json"))
+            or sorted(job_out.glob("*full_data_sample_0.json"))
+        )
         if pae_matches:
             metrics.update(
                 extract_cdr3_pep_ipae(

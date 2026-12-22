@@ -30,6 +30,7 @@ from matchmakers_tcr.pipelines.cofold_screen import (
     build_boltz2_cli_command,
     build_protenix_cli_command,
     export_validated_submission,
+    extract_protenix_pae_to_npz,
     prepare_cofold_jobs,
     score_completed_jobs,
     select_ranked_portfolio,
@@ -259,7 +260,7 @@ def run_protenix_cofold_batch(
     *,
     model_name: str = DEFAULT_PROTENIX_MODEL,
     seed: int = 101,
-    n_sample: int = 1,
+    n_sample: int = 5,
 ) -> dict[str, Any]:
     """Run a batch of Protenix TCR-pMHC co-folding jobs on L40S using cached weights."""
     t0 = time.perf_counter()
@@ -306,6 +307,7 @@ def run_protenix_cofold_batch(
             seeds=(seed,),
             n_sample=n_sample,
             use_msa=True,
+            need_atom_confidence=True,
         )
         env = os.environ.copy()
         env["PROTENIX_ROOT_DIR"] = PROTENIX_ROOT
@@ -325,6 +327,9 @@ def run_protenix_cofold_batch(
             for art in pred_dir.iterdir():
                 if art.is_file():
                     shutil.copy2(art, dest_dir / art.name)
+            full0 = sorted(pred_dir.glob("*full_data_sample_0.json"))
+            if full0:
+                extract_protenix_pae_to_npz(full0[0], dest_dir / f"pae_{job_id}.npz")
         weights_vol.commit()
         runs_vol.commit()
 

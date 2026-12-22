@@ -33,10 +33,12 @@ from matchmakers_tcr.pipelines.cofold_screen import (  # noqa: E402
     build_protenix_cli_command,
     build_v_gene_msa_cache_plan,
     export_validated_submission,
+    extract_protenix_pae_to_npz,
     prepare_cofold_jobs,
     score_completed_jobs,
     select_ranked_portfolio,
 )
+from matchmakers_tcr.pipelines.msa_cache import build_candidate_msa_cache  # noqa: E402
 from matchmakers_tcr.pipelines.schemas import (  # noqa: E402
     ALL_CONFORMER_SCORE_COLUMNS,
     EVALUATED_CANDIDATE_COLUMNS,
@@ -301,6 +303,198 @@ def _run_boltz2_chunked(
     return summaries, done_count, chunk_plans
 
 
+def _run_protenix_chunked(
+    engine_jobs: Sequence[CofoldJobSpec],
+    out_dir: Path,
+    *,
+    shard_index: int,
+    num_shards: int,
+    total_shard_jobs: int,
+    completed_so_far: int,
+    chunk_size: int,
+    protenix_root: str | None,
+    protenix_model: str,
+    seed: int,
+    protenix_n_samples: int,
+    allow_unsafe_single_seq: bool,
+    dry_run: bool,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Run pending Protenix jobs in batched JSON chunks to amortize model weight loading."""
+    if chunk_size < 1:
+        raise ValueError(f"protenix_chunk_size must be >= 1, got {chunk_size}")
+
+    summaries: list[dict[str, Any]] = []
+    chunk_plans: list[dict[str, Any]] = []
+    pending: list[CofoldJobSpec] = []
+    done_count = completed_so_far
+
+    for job in engine_jobs:
+        if _is_job_completed(job, out_dir, backfill_ckpt=not dry_run):
+            summaries.append(
+                {"job_id": job.job_id, "engine": "protenix", "status": "skipped_cached"}
+            )
+            done_count += 1
+        else:
+            pending.append(job)
+
+    if not pending:
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine=protenix "
+            f"all {len(engine_jobs)} jobs already cached ({done_count}/{total_shard_jobs})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return summaries, done_count, chunk_plans
+
+    env = os.environ.copy()
+    if protenix_root:
+        env["PROTENIX_ROOT_DIR"] = protenix_root
+    env["PYTHONUNBUFFERED"] = "1"
+
+    n_chunks = (len(pending) + chunk_size - 1) // chunk_size
+    for chunk_idx in range(n_chunks):
+        chunk_jobs = pending[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+        chunk_root = (
+            out_dir / "tmp" / "protenix" / f"shard_{shard_index}" / f"chunk_{chunk_idx:04d}"
+        )
+        chunk_batch_json = chunk_root / "inputs.json"
+        chunk_out_dir = chunk_root / "out"
+
+        cmd = build_protenix_cli_command(
+            chunk_batch_json,
+            chunk_out_dir,
+            model_name=protenix_model,
+            seeds=(seed,),
+            n_sample=protenix_n_samples,
+            use_msa=True,
+            need_atom_confidence=True,
+            allow_unsafe_single_seq=allow_unsafe_single_seq,
+        )
+        chunk_plans.append(
+            {
+                "engine": "protenix",
+                "chunk_index": chunk_idx,
+                "n_jobs": len(chunk_jobs),
+                "first_job_id": chunk_jobs[0].job_id,
+                "last_job_id": chunk_jobs[-1].job_id,
+                "cmd": cmd,
+            }
+        )
+
+        if dry_run:
+            for job in chunk_jobs:
+                summaries.append(
+                    {
+                        "job_id": job.job_id,
+                        "engine": "protenix",
+                        "status": "dry_run",
+                        "chunk_index": chunk_idx,
+                    }
+                )
+            continue
+
+        shutil.rmtree(chunk_root, ignore_errors=True)
+        chunk_root.mkdir(parents=True, exist_ok=True)
+        chunk_out_dir.mkdir(parents=True, exist_ok=True)
+
+        batch_objs: list[dict[str, Any]] = []
+        for job in chunk_jobs:
+            src_json = _resolve_job_input_path(job, out_dir)
+            if not src_json.is_file():
+                raise FileNotFoundError(
+                    f"Missing Protenix input JSON for {job.job_id}: {src_json}"
+                )
+            loaded = json.loads(src_json.read_text(encoding="utf-8"))
+            job_obj = loaded[0] if isinstance(loaded, list) else loaded
+            batch_objs.append(job_obj)
+        chunk_batch_json.write_text(json.dumps(batch_objs, indent=2), encoding="utf-8")
+
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine=protenix "
+            f"starting chunk {chunk_idx + 1}/{n_chunks} ({len(chunk_jobs)} jobs) | "
+            f"progress={done_count}/{total_shard_jobs}",
+            file=sys.stderr,
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, env=env, stdout=sys.stderr, stderr=sys.stderr, text=True)
+        chunk_elapsed = round(time.perf_counter() - t0, 2)
+
+        copied_in_chunk = 0
+        missing_jobs: list[str] = []
+        per_job_elapsed = round(chunk_elapsed / max(1, len(chunk_jobs)), 2)
+        for job in chunk_jobs:
+            pred_dir = chunk_out_dir / job.job_id / f"seed_{seed}" / "predictions"
+            if not pred_dir.is_dir():
+                matches = list(chunk_out_dir.rglob(f"{job.job_id}*sample_0.cif"))
+                if matches:
+                    pred_dir = matches[0].parent
+            cifs0 = sorted(pred_dir.glob("*sample_0.cif")) if pred_dir.is_dir() else []
+            if not cifs0:
+                missing_jobs.append(job.job_id)
+                continue
+
+            job_results_dir = out_dir / "results" / "protenix" / job.job_id
+            job_results_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cifs0[0], job_results_dir / f"{job.job_id}_sample_0.cif")
+
+            confs0 = sorted(pred_dir.glob("*summary_confidence_sample_0.json"))
+            if confs0:
+                shutil.copy2(
+                    confs0[0],
+                    job_results_dir / f"{job.job_id}_summary_confidence_sample_0.json",
+                )
+
+            full0 = sorted(pred_dir.glob("*full_data_sample_0.json"))
+            pae_npz_written = False
+            if full0:
+                extracted = extract_protenix_pae_to_npz(
+                    full0[0], job_results_dir / f"pae_{job.job_id}.npz"
+                )
+                pae_npz_written = extracted is not None
+
+            ckpt_file = out_dir / "checkpoints" / "protenix" / f"{job.job_id}.done.json"
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "job_id": job.job_id,
+                "engine": "protenix",
+                "status": "completed",
+                "elapsed_sec": per_job_elapsed,
+                "chunk_elapsed_sec": chunk_elapsed,
+                "chunk_size": len(chunk_jobs),
+                "n_samples": protenix_n_samples,
+                "pae_npz": pae_npz_written,
+                "seed": seed,
+            }
+            ckpt_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            summaries.append(meta)
+            copied_in_chunk += 1
+            done_count += 1
+
+        shutil.rmtree(chunk_root, ignore_errors=True)
+
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine=protenix "
+            f"finished chunk {chunk_idx + 1}/{n_chunks}: {copied_in_chunk}/{len(chunk_jobs)} "
+            f"copied in {chunk_elapsed:.1f}s | progress={done_count}/{total_shard_jobs}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Protenix chunk {chunk_idx + 1}/{n_chunks} failed "
+                f"(rc={proc.returncode}; salvaged {copied_in_chunk}/{len(chunk_jobs)} jobs)."
+            )
+        if missing_jobs:
+            raise FileNotFoundError(
+                f"Protenix chunk {chunk_idx + 1}/{n_chunks} produced no sample_0 CIF for "
+                f"{len(missing_jobs)}/{len(chunk_jobs)} jobs: {missing_jobs[:5]}"
+            )
+
+    return summaries, done_count, chunk_plans
+
+
 def _run_job_local(
     job: CofoldJobSpec,
     out_dir: Path,
@@ -310,9 +504,11 @@ def _run_job_local(
     protenix_model: str,
     seed: int,
     diffusion_samples: int,
+    protenix_n_samples: int = 5,
     recycling_steps: int,
     sampling_steps: int,
     use_msa_server: bool,
+    allow_unsafe_single_seq: bool = False,
     dry_run: bool,
 ) -> dict[str, Any]:
     if _is_job_completed(job, out_dir, backfill_ckpt=not dry_run):
@@ -345,8 +541,10 @@ def _run_job_local(
             tmp_dir,
             model_name=protenix_model,
             seeds=(seed,),
-            n_sample=diffusion_samples,
+            n_sample=protenix_n_samples,
             use_msa=True,
+            need_atom_confidence=True,
+            allow_unsafe_single_seq=allow_unsafe_single_seq,
         )
         env = os.environ.copy()
         if protenix_root:
@@ -390,6 +588,9 @@ def _run_job_local(
         for artifact in pred_dirs[0].iterdir():
             if artifact.is_file():
                 shutil.copy2(artifact, job_results_dir / artifact.name)
+        full0 = sorted(pred_dirs[0].glob("*full_data_sample_0.json"))
+        if full0:
+            extract_protenix_pae_to_npz(full0[0], job_results_dir / f"pae_{job.job_id}.npz")
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
     meta = {
@@ -501,6 +702,39 @@ def build_parser() -> argparse.ArgumentParser:
         default="protenix_base_default_v1.0.0",
         help="Protenix checkpoint name.",
     )
+    parser.add_argument(
+        "--protenix-chunk-size",
+        type=int,
+        default=25,
+        help="Number of pending Protenix jobs batched per `protenix pred` call during run-local.",
+    )
+    parser.add_argument(
+        "--protenix-n-samples",
+        type=int,
+        default=5,
+        help="Number of diffusion samples (`-e`) per Protenix job.",
+    )
+    parser.add_argument(
+        "--allow-unsafe-protenix-single-seq",
+        action="store_true",
+        help=(
+            "Override the fail-fast safety guard that blocks non-ESM Protenix checkpoints "
+            "without MSAs."
+        ),
+    )
+    parser.add_argument(
+        "--build-msa-cache",
+        action="store_true",
+        help=(
+            "Verify/build exact candidate-length Protenix A3M MSAs under --msa-dir "
+            "during --mode prepare."
+        ),
+    )
+    parser.add_argument(
+        "--fetch-missing-msas",
+        action="store_true",
+        help="Fetch missing core/germline V-gene MSAs from ColabFold API when --build-msa-cache.",
+    )
     parser.add_argument("--seed", type=int, default=101, help="Random seed for inference.")
     parser.add_argument(
         "--diffusion-samples",
@@ -611,6 +845,10 @@ def _serialize_per_engine_record(rec: EvaluatedCandidateRecord) -> dict[str, Any
         "cdr3b_hydrophobic_frac": rec.cdr3b_hydrophobic_frac,
         "induced_fit_nearest_conformer": rec.induced_fit_nearest_conformer,
         "induced_fit_pep_rmsd": rec.induced_fit_pep_rmsd,
+        "protenix_wt_iptm": rec.protenix_wt_iptm,
+        "protenix_delta_iptm": rec.protenix_delta_iptm,
+        "protenix_geom_pass": rec.protenix_geom_pass,
+        "protenix_tier0": rec.protenix_tier0,
         "final_score": rec.final_score,
     }
 
@@ -639,6 +877,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.targets:
             wanted = set(args.targets)
             candidates = [c for c in candidates if c.target_id in wanted]
+        if args.build_msa_cache:
+            if not args.msa_dir:
+                raise ValueError("--build-msa-cache requires --msa-dir.")
+            build_candidate_msa_cache(
+                candidates,
+                manifest,
+                args.msa_dir,
+                fetch_missing=args.fetch_missing_msas,
+            )
         jobs = prepare_cofold_jobs(
             candidates,
             manifest,
@@ -652,6 +899,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             template_top_k=args.template_top_k,
             max_candidates_per_target=args.max_candidates_per_target,
             use_msa_server=args.use_msa_server,
+            protenix_model=args.protenix_model,
+            allow_unsafe_protenix_single_seq=args.allow_unsafe_protenix_single_seq,
         )
         if args.write_msa_plan:
             trav = sorted({c.V_alpha for c in candidates})
@@ -695,6 +944,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 template_top_k=args.template_top_k,
                 max_candidates_per_target=args.max_candidates_per_target,
                 use_msa_server=args.use_msa_server,
+                protenix_model=args.protenix_model,
+                allow_unsafe_protenix_single_seq=args.allow_unsafe_protenix_single_seq,
             )
         else:
             jobs = [j for j in _load_jobs(plan_path) if j.engine in set(args.engines)]
@@ -706,11 +957,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.boltz_chunk_size < 1:
             raise ValueError(f"--boltz-chunk-size must be >= 1, got {args.boltz_chunk_size}")
+        if args.protenix_chunk_size < 1:
+            raise ValueError(
+                f"--protenix-chunk-size must be >= 1, got {args.protenix_chunk_size}"
+            )
 
         shard_jobs = [j for idx, j in enumerate(jobs) if idx % args.num_shards == args.shard_index]
         total_shard_jobs = len(shard_jobs)
         summaries: list[dict[str, Any]] = []
         chunk_plans: list[dict[str, Any]] = []
+        protenix_chunk_plans: list[dict[str, Any]] = []
         done_count = 0
 
         # Group Boltz-2 jobs by engine and run in chunked YAML directories.
@@ -742,8 +998,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             summaries.extend(eng_summaries)
             chunk_plans.extend(eng_chunks)
 
-        # Run non-Boltz jobs (e.g., Protenix) per job with checkpointing.
-        other_jobs = [j for j in shard_jobs if j.engine not in ENGINE_BOLTZ_CONFIGS]
+        # Run Protenix jobs in batched JSON chunks.
+        protenix_jobs = [j for j in shard_jobs if j.engine == "protenix"]
+        if protenix_jobs:
+            px_summaries, done_count, px_chunks = _run_protenix_chunked(
+                protenix_jobs,
+                out_dir,
+                shard_index=args.shard_index,
+                num_shards=args.num_shards,
+                total_shard_jobs=total_shard_jobs,
+                completed_so_far=done_count,
+                chunk_size=args.protenix_chunk_size,
+                protenix_root=args.protenix_root,
+                protenix_model=args.protenix_model,
+                seed=args.seed,
+                protenix_n_samples=args.protenix_n_samples,
+                allow_unsafe_single_seq=args.allow_unsafe_protenix_single_seq,
+                dry_run=args.dry_run,
+            )
+            summaries.extend(px_summaries)
+            protenix_chunk_plans.extend(px_chunks)
+
+        # Run any remaining non-Boltz, non-Protenix jobs per job with checkpointing.
+        other_jobs = [
+            j for j in shard_jobs if j.engine not in ENGINE_BOLTZ_CONFIGS and j.engine != "protenix"
+        ]
         for job in other_jobs:
             meta = _run_job_local(
                 job,
@@ -753,9 +1032,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 protenix_model=args.protenix_model,
                 seed=args.seed,
                 diffusion_samples=args.diffusion_samples,
+                protenix_n_samples=args.protenix_n_samples,
                 recycling_steps=args.recycling_steps,
                 sampling_steps=args.sampling_steps,
                 use_msa_server=args.use_msa_server,
+                allow_unsafe_single_seq=args.allow_unsafe_protenix_single_seq,
                 dry_run=args.dry_run,
             )
             summaries.append(meta)
@@ -780,13 +1061,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             "shard": f"{args.shard_index}/{args.num_shards}",
             "n_shard_jobs": total_shard_jobs,
             "boltz_chunk_size": args.boltz_chunk_size,
+            "protenix_chunk_size": args.protenix_chunk_size,
+            "protenix_n_samples": args.protenix_n_samples,
             "n_boltz_chunks_by_engine": n_chunks_by_engine,
+            "n_protenix_chunks": len(protenix_chunk_plans),
             "completed": sum(1 for s in summaries if s["status"] == "completed"),
             "skipped_cached": sum(1 for s in summaries if s["status"] == "skipped_cached"),
             "dry_run": args.dry_run,
         }
         if args.dry_run:
             output_summary["planned_chunks"] = chunk_plans[:6]
+            output_summary["planned_protenix_chunks"] = protenix_chunk_plans[:6]
         print(json.dumps(output_summary, indent=2))
         return 0
 
