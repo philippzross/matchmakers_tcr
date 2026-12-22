@@ -749,6 +749,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=1,
         help="Diffusion samples per job.",
     )
+    parser.add_argument(
+        "--sample-agg",
+        choices=["model_0", "median", "mean"],
+        default="median",
+        help="Aggregation mode across diffusion samples during --mode score.",
+    )
     parser.add_argument("--recycling-steps", type=int, default=3, help="Boltz-2 recycling steps.")
     parser.add_argument("--sampling-steps", type=int, default=200, help="Boltz-2 sampling steps.")
     parser.add_argument(
@@ -910,6 +916,7 @@ def _serialize_per_engine_record(rec: EvaluatedCandidateRecord) -> dict[str, Any
         "protenix_delta_iptm": rec.protenix_delta_iptm,
         "protenix_geom_pass": rec.protenix_geom_pass,
         "protenix_tier0": rec.protenix_tier0,
+        "n_diffusion_samples": rec.n_diffusion_samples,
         "final_score": rec.final_score,
     }
 
@@ -1153,6 +1160,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir / "results",
             manifest,
             targets_dir=args.targets_dir,
+            sample_agg=args.sample_agg,
         )
         write_records_csv(evaluated, eval_csv, EVALUATED_CANDIDATE_COLUMNS)
         if all_conf_rows:
@@ -1173,6 +1181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     out_dir / "results",
                     manifest,
                     targets_dir=args.targets_dir,
+                    sample_agg=args.sample_agg,
                 )
                 per_engine_eval[eng] = [_serialize_per_engine_record(r) for r in eng_eval]
         per_engine_json.parent.mkdir(parents=True, exist_ok=True)

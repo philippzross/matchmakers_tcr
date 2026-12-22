@@ -2724,7 +2724,9 @@ def test_run_cofold_screen_score_writes_per_engine_evaluated_json(
         manifest: Any,
         *,
         targets_dir: Any = None,
+        sample_agg: str = "median",
     ) -> tuple[list[EvaluatedCandidateRecord], list[AllConformerScoreRecord]]:
+        assert sample_agg == "median"
         engines_seen = sorted({j.engine for j in jobs})
         iptm = 0.91 if engines_seen == ["boltz2_xray"] else 0.87
         rec = EvaluatedCandidateRecord(
@@ -2823,6 +2825,7 @@ def test_run_cofold_screen_score_writes_per_engine_evaluated_json(
         "delta_decoy_pair_iptm",
         "delta_ipae",
         "delta_iptm",
+        "n_diffusion_samples",
         "final_score",
     ):
         assert key in per_eng["boltz2_xray"][0]
@@ -4573,3 +4576,475 @@ def test_multi_engine_rank_export_regression_on_full_scale_artifacts(tmp_path: P
     assert rc_compat == 0
     assert compat_out.is_file()
     assert compat_eval.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Step 5: Multi-sample + cached-MSA Boltz-2 scoring & aggregation
+# ---------------------------------------------------------------------------
+
+
+def test_a3m_records_to_boltz_csv_and_cache_emission(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.msa_cache import (
+        a3m_records_to_boltz_csv,
+        build_candidate_msa_cache,
+        safe_gene_name,
+    )
+
+    ref = load_reference()
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_csv_1",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV14/DV4",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+    alpha_var = assemble_alpha(
+        cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, ref, include_constant=False
+    )
+    beta_var = assemble_beta(
+        cand.V_beta, cand.CDR3_beta, cand.J_beta, ref, include_constant=False
+    )
+
+    # 1. Lowercase insertion stripping, key,sequence format, max_hits cap, LF endings.
+    pad_a = "-" * (len(alpha_var) - len(ref.trav[cand.V_alpha]))
+    hit1_ins = ref.trav[cand.V_alpha][:3] + "xyz" + ref.trav[cand.V_alpha][3:] + pad_a
+    hit2 = ref.trav[cand.V_alpha].replace("A", "-", 1) + pad_a
+    out_csv = tmp_path / "direct.csv"
+    n_rows = a3m_records_to_boltz_csv(
+        [(">query", alpha_var), (">h1", hit1_ins), (">h2", hit2)],
+        out_csv,
+        max_hits=2,
+    )
+    assert n_rows == 2
+    raw_bytes = out_csv.read_bytes()
+    assert b"\r" not in raw_bytes
+    lines = raw_bytes.decode("utf-8").splitlines()
+    assert lines[0] == "key,sequence"
+    assert lines[1] == f"0,{alpha_var}"
+    assert lines[2].startswith("-1,")
+    assert len(lines[2].split(",", 1)[1]) == len(alpha_var)
+    assert lines[2].split(",", 1)[1].isupper() or "-" in lines[2].split(",", 1)[1]
+    assert not any(ch.islower() for ch in lines[2].split(",", 1)[1])
+
+    # Column mismatch rejected
+    with pytest.raises(ValueError, match="column mismatch"):
+        a3m_records_to_boltz_csv(
+            [(">query", alpha_var), (">bad", "MQR")],
+            tmp_path / "bad.csv",
+        )
+
+    # 2. build_candidate_msa_cache(..., emit_boltz_csv=True) emits heavy/b2m/candidate CSVs.
+    msa_dir = tmp_path / "msa_csv_cache"
+    v_dir = msa_dir / "v_genes"
+    v_dir.mkdir(parents=True)
+    (msa_dir / "heavy_unpaired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n>h1\n{manifest.hla_a0201_heavy_seq}\n",
+        encoding="utf-8",
+    )
+    (msa_dir / "heavy_paired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "b2m_unpaired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n>b1\n{manifest.human_b2m_seq}\n",
+        encoding="utf-8",
+    )
+    (msa_dir / "b2m_paired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n", encoding="utf-8"
+    )
+    va_seq = ref.trav[cand.V_alpha]
+    vb_seq = ref.trbv[cand.V_beta]
+    (v_dir / f"{safe_gene_name(cand.V_alpha)}_unpaired.a3m").write_text(
+        f">query\n{va_seq}\n>ha\n{va_seq[:2]}ins{va_seq[2:]}\n", encoding="utf-8"
+    )
+    (v_dir / f"{safe_gene_name(cand.V_beta)}_unpaired.a3m").write_text(
+        f">query\n{vb_seq}\n>hb\n{vb_seq}\n", encoding="utf-8"
+    )
+
+    summary = build_candidate_msa_cache(
+        [cand], manifest, msa_dir, ref=ref, fetch_missing=False, emit_boltz_csv=True
+    )
+    assert summary["emit_boltz_csv"] is True
+
+    for csv_path, expected_seq in (
+        (msa_dir / "heavy.csv", manifest.hla_a0201_heavy_seq),
+        (msa_dir / "b2m.csv", manifest.human_b2m_seq),
+        (msa_dir / "chains" / f"{cand.candidate_id}_alpha.csv", alpha_var),
+        (msa_dir / "chains" / f"{cand.candidate_id}_beta.csv", beta_var),
+    ):
+        assert csv_path.is_file()
+        rows = csv_path.read_text(encoding="utf-8").splitlines()
+        assert rows[0] == "key,sequence"
+        assert rows[1] == f"0,{expected_seq}"
+        assert len(rows) == 3
+        hit_seq = rows[2].split(",", 1)[1]
+        assert len(hit_seq) == len(expected_seq)
+        assert not any(ch.islower() for ch in hit_seq)
+
+    # emit_boltz_csv=False omits CSVs
+    msa_no_csv = tmp_path / "msa_no_csv"
+    v_no_csv = msa_no_csv / "v_genes"
+    v_no_csv.mkdir(parents=True)
+    for fn in ("heavy_unpaired.a3m", "heavy_paired.a3m", "b2m_unpaired.a3m", "b2m_paired.a3m"):
+        (msa_no_csv / fn).write_text((msa_dir / fn).read_text(encoding="utf-8"), encoding="utf-8")
+    for g in (cand.V_alpha, cand.V_beta):
+        fn = f"{safe_gene_name(g)}_unpaired.a3m"
+        (v_no_csv / fn).write_text((v_dir / fn).read_text(encoding="utf-8"), encoding="utf-8")
+    build_candidate_msa_cache(
+        [cand], manifest, msa_no_csv, ref=ref, fetch_missing=False, emit_boltz_csv=False
+    )
+    assert not (msa_no_csv / "heavy.csv").exists()
+    assert not (msa_no_csv / "chains" / f"{cand.candidate_id}_alpha.csv").exists()
+
+
+def test_prepare_cofold_jobs_boltz_auto_builds_exact_candidate_csv(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.cofold_screen import prepare_cofold_jobs
+    from matchmakers_tcr.pipelines.msa_cache import safe_gene_name
+
+    ref = load_reference()
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_boltz_pad",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+    alpha_var = assemble_alpha(
+        cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, ref, include_constant=False
+    )
+    beta_var = assemble_beta(
+        cand.V_beta, cand.CDR3_beta, cand.J_beta, ref, include_constant=False
+    )
+
+    # 1. With cached A3Ms (even when legacy short v_genes/*.csv also exists), auto-build
+    #    heavy.csv, b2m.csv, and exact candidate-length chains/<cid>_{alpha,beta}.csv.
+    msa_dir = tmp_path / "msa_a3m"
+    v_dir = msa_dir / "v_genes"
+    v_dir.mkdir(parents=True)
+    (msa_dir / "heavy_unpaired.a3m").write_text(
+        f">query\n{manifest.hla_a0201_heavy_seq}\n", encoding="utf-8"
+    )
+    (msa_dir / "b2m_unpaired.a3m").write_text(
+        f">query\n{manifest.human_b2m_seq}\n", encoding="utf-8"
+    )
+    va_seq = ref.trav[cand.V_alpha]
+    vb_seq = ref.trbv[cand.V_beta]
+    (v_dir / f"{safe_gene_name(cand.V_alpha)}_unpaired.a3m").write_text(
+        f">query\n{va_seq}\n>ha\n{va_seq}\n", encoding="utf-8"
+    )
+    (v_dir / f"{safe_gene_name(cand.V_beta)}_unpaired.a3m").write_text(
+        f">query\n{vb_seq}\n>hb\n{vb_seq}\n", encoding="utf-8"
+    )
+    # Stub legacy shorter unpadded V-gene CSVs to verify they are NOT preferred over A3M padding.
+    (v_dir / f"{safe_gene_name(cand.V_alpha)}.csv").write_text(
+        f"key,sequence\n0,{va_seq}\n", encoding="utf-8"
+    )
+    (v_dir / f"{safe_gene_name(cand.V_beta)}.csv").write_text(
+        f"key,sequence\n0,{vb_seq}\n", encoding="utf-8"
+    )
+
+    jobs = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        tmp_path / "out_a3m",
+        ref=ref,
+        engines=("boltz2_xray",),
+        include_decoys=False,
+        msa_dir=msa_dir,
+    )
+    assert len(jobs) == 2
+    cand_a_csv = msa_dir / "chains" / f"{cand.candidate_id}_alpha.csv"
+    cand_b_csv = msa_dir / "chains" / f"{cand.candidate_id}_beta.csv"
+    assert (msa_dir / "heavy.csv").is_file()
+    assert (msa_dir / "b2m.csv").is_file()
+    assert cand_a_csv.is_file() and cand_b_csv.is_file()
+
+    a_lines = cand_a_csv.read_text(encoding="utf-8").splitlines()
+    b_lines = cand_b_csv.read_text(encoding="utf-8").splitlines()
+    assert a_lines[1] == f"0,{alpha_var}"
+    assert len(a_lines[2].split(",", 1)[1]) == len(alpha_var)
+    assert b_lines[1] == f"0,{beta_var}"
+    assert len(b_lines[2].split(",", 1)[1]) == len(beta_var)
+
+    yaml_text = Path(jobs[0].input_path).read_text(encoding="utf-8")
+    assert str(msa_dir / "heavy.csv") in yaml_text
+    assert str(msa_dir / "b2m.csv") in yaml_text
+    assert str(cand_a_csv) in yaml_text
+    assert str(cand_b_csv) in yaml_text
+    assert str(v_dir / f"{safe_gene_name(cand.V_alpha)}.csv") not in yaml_text
+
+    # 2. Legacy fallback: if NO .a3m exists at all, v_genes/<safe_gene>.csv is still accepted.
+    legacy_dir = tmp_path / "msa_legacy"
+    legacy_v = legacy_dir / "v_genes"
+    legacy_v.mkdir(parents=True)
+    (legacy_dir / "heavy.csv").write_text("key,sequence\n0,AAA\n", encoding="utf-8")
+    (legacy_dir / "b2m.csv").write_text("key,sequence\n0,BBB\n", encoding="utf-8")
+    legacy_va = legacy_v / f"{safe_gene_name(cand.V_alpha)}.csv"
+    legacy_vb = legacy_v / f"{safe_gene_name(cand.V_beta)}.csv"
+    legacy_va.write_text(f"key,sequence\n0,{alpha_var}\n", encoding="utf-8")
+    legacy_vb.write_text(f"key,sequence\n0,{beta_var}\n", encoding="utf-8")
+    jobs_legacy = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        tmp_path / "out_legacy",
+        ref=ref,
+        engines=("boltz2_xray",),
+        include_decoys=False,
+        msa_dir=legacy_dir,
+    )
+    yaml_legacy = Path(jobs_legacy[0].input_path).read_text(encoding="utf-8")
+    assert str(legacy_va) in yaml_legacy
+    assert str(legacy_vb) in yaml_legacy
+
+
+def test_score_completed_jobs_multisample_aggregation_and_geom_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from matchmakers_tcr.pipelines import cofold_screen
+
+    manifest = load_design_manifest()
+    yls = manifest.targets["YLS"]
+    targets_dir = tmp_path / "targets"
+    yls_dir = targets_dir / "YLS"
+    yls_dir.mkdir(parents=True)
+    for conf in yls.conformers:
+        (yls_dir / Path(conf.modal_path).name).write_text(conf.conformer_id, encoding="utf-8")
+
+    cand = DesignedCandidateRecord(
+        candidate_id="cand_ms",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+
+    # Small synthetic chain dimensions so PAE JSONs are tiny and fast.
+    chain_lengths = {"A": 2, "B": 1, "C": 2, "D": 3, "E": 3}  # total=11: pep=3..5, D=5..8, E=8..11
+    cdr3a_rng = (0, 2)
+    cdr3b_rng = (0, 2)
+
+    def _make_pae_matrix(cdr3a_val: float, cdr3b_val: float) -> list[list[float]]:
+        mat = [[10.0 for _ in range(11)] for _ in range(11)]
+        for p in (3, 4):
+            for a in (5, 6):
+                mat[p][a] = cdr3a_val
+                mat[a][p] = cdr3a_val
+            for b in (8, 9):
+                mat[p][b] = cdr3b_val
+                mat[b][p] = cdr3b_val
+        return mat
+
+    results_dir = tmp_path / "results"
+    jid = "cand_ms__target__boltz2_xray"
+    jdir = results_dir / "boltz2_xray" / jid
+    jdir.mkdir(parents=True)
+
+    # model_0: iptm=0.80, ipae=2.0, geom PASS (cross=50.0)
+    # model_1: iptm=0.92, ipae=2.2, geom PASS (cross=60.0) -> highest-iptm passing sample
+    # model_2: iptm=0.99, ipae=14.0 (outlier!), geom FAIL (cross=10.0)
+    sample_specs = [
+        (0, 0.80, 0.72, 2.0, 2.0),
+        (1, 0.92, 0.84, 2.2, 2.2),
+        (2, 0.99, 0.90, 14.0, 14.0),
+    ]
+    for idx, iptm_val, pair_val, a_ipae, b_ipae in sample_specs:
+        (jdir / f"{jid}_model_{idx}.cif").write_text(f"M{idx}", encoding="utf-8")
+        (jdir / f"confidence_{jid}_model_{idx}.json").write_text(
+            json.dumps(
+                {
+                    "iptm": iptm_val,
+                    "confidence_score": iptm_val,
+                    "pair_chains_iptm": {
+                        "2": {"3": pair_val, "4": pair_val},
+                        "3": {"2": pair_val},
+                        "4": {"2": pair_val},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (jdir / f"pae_{jid}_model_{idx}.json").write_text(
+            json.dumps({"pae": _make_pae_matrix(a_ipae, b_ipae)}),
+            encoding="utf-8",
+        )
+
+    job = cofold_screen.CofoldJobSpec(
+        job_id=jid,
+        candidate_id=cand.candidate_id,
+        target_id="YLS",
+        condition="target",
+        conformer_id="YLS_MD0",
+        is_wt=False,
+        peptide="YLSGLNYLV",
+        engine="boltz2_xray",
+        method="x-ray diffraction",
+        groove_only=False,
+        include_b2m=True,
+        template_cif_path=None,
+        input_path=f"{jid}.yaml",
+        cdr3_alpha_range=cdr3a_rng,
+        cdr3_beta_range=cdr3b_rng,
+        chain_lengths=chain_lengths,
+    )
+
+    geom_by_tag = {
+        "M0": cofold_screen.CofoldGeometryMetrics(
+            crossing_angle_deg=50.0,
+            incident_angle_deg=10.0,
+            canonical_polarity=True,
+            pep_contacts=100,
+            mhc_contacts=200,
+            total_contacts=300,
+            pep_contact_fraction=0.3333,
+        ),
+        "M1": cofold_screen.CofoldGeometryMetrics(
+            crossing_angle_deg=60.0,
+            incident_angle_deg=8.0,
+            canonical_polarity=True,
+            pep_contacts=110,
+            mhc_contacts=190,
+            total_contacts=300,
+            pep_contact_fraction=0.3667,
+        ),
+        "M2": cofold_screen.CofoldGeometryMetrics(
+            crossing_angle_deg=10.0,  # out of [25, 85] gate!
+            incident_angle_deg=10.0,
+            canonical_polarity=True,
+            pep_contacts=100,
+            mhc_contacts=200,
+            total_contacts=300,
+            pep_contact_fraction=0.3333,
+        ),
+    }
+    monkeypatch.setattr(
+        cofold_screen,
+        "compute_cofold_geometry_and_contacts",
+        lambda path, **kw: geom_by_tag[Path(path).read_text(encoding="utf-8")],
+    )
+    induced_fit_cifs: list[str] = []
+
+    def _fake_induced_fit(cif_path: Any, tspec: Any, t_root: Any, **kw: Any) -> Any:
+        induced_fit_cifs.append(Path(cif_path).name)
+        return "YLS_MD0", 0.42, []
+
+    monkeypatch.setattr(cofold_screen, "assign_induced_fit_conformer", _fake_induced_fit)
+
+    # 1. sample_agg="median": outlier suppressed, model_1 chosen for geometry & induced fit.
+    ev_med, _ = cofold_screen.score_completed_jobs(
+        [job], [cand], results_dir, manifest, targets_dir=targets_dir, sample_agg="median"
+    )
+    assert len(ev_med) == 1
+    assert ev_med[0].n_diffusion_samples == 3
+    assert ev_med[0].target_iptm == pytest.approx(0.92)
+    assert ev_med[0].target_pep_tcr_iptm == pytest.approx(0.84)
+    assert ev_med[0].target_cdr3_pep_ipae == pytest.approx(2.2)
+    assert ev_med[0].crossing_angle_deg == pytest.approx(60.0)
+    assert induced_fit_cifs[-1] == f"{jid}_model_1.cif"
+
+    # 2. sample_agg="mean": exact mean across all 3 samples.
+    ev_mean, _ = cofold_screen.score_completed_jobs(
+        [job], [cand], results_dir, manifest, targets_dir=targets_dir, sample_agg="mean"
+    )
+    assert ev_mean[0].n_diffusion_samples == 3
+    assert ev_mean[0].target_iptm == pytest.approx((0.80 + 0.92 + 0.99) / 3.0)
+    assert ev_mean[0].target_pep_tcr_iptm == pytest.approx((0.72 + 0.84 + 0.90) / 3.0)
+    assert ev_mean[0].target_cdr3_pep_ipae == pytest.approx((2.0 + 2.2 + 14.0) / 3.0)
+    assert ev_mean[0].crossing_angle_deg == pytest.approx(60.0)
+
+    # 3. sample_agg="model_0": reproduces model_0 directly, still records K=3.
+    ev_m0, _ = cofold_screen.score_completed_jobs(
+        [job], [cand], results_dir, manifest, targets_dir=targets_dir, sample_agg="model_0"
+    )
+    assert ev_m0[0].n_diffusion_samples == 3
+    assert ev_m0[0].target_iptm == pytest.approx(0.80)
+    assert ev_m0[0].target_pep_tcr_iptm == pytest.approx(0.72)
+    assert ev_m0[0].target_cdr3_pep_ipae == pytest.approx(2.0)
+    assert ev_m0[0].crossing_angle_deg == pytest.approx(50.0)
+    assert induced_fit_cifs[-1] == f"{jid}_model_0.cif"
+
+    # 4. Fallback to model_0 when NO sample passes geometry gates.
+    fail_geom = cofold_screen.CofoldGeometryMetrics(
+        crossing_angle_deg=5.0,
+        incident_angle_deg=10.0,
+        canonical_polarity=True,
+        pep_contacts=100,
+        mhc_contacts=200,
+        total_contacts=300,
+        pep_contact_fraction=0.3333,
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "compute_cofold_geometry_and_contacts",
+        lambda path, **kw: fail_geom,
+    )
+    ev_fallback, _ = cofold_screen.score_completed_jobs(
+        [job], [cand], results_dir, manifest, targets_dir=targets_dir, sample_agg="median"
+    )
+    assert ev_fallback[0].crossing_angle_deg == pytest.approx(5.0)
+    assert induced_fit_cifs[-1] == f"{jid}_model_0.cif"
+
+    # 5. Protenix multi-sample discovery (`*sample_<idx>.*`).
+    p_jid = "cand_ms__target__protenix"
+    p_dir = results_dir / "protenix" / p_jid
+    p_dir.mkdir(parents=True)
+    for idx, iptm_val, ipae_val in ((0, 0.78, 3.0), (1, 0.86, 3.4), (2, 0.91, 9.0)):
+        (p_dir / f"{p_jid}_sample_{idx}.cif").write_text(f"P{idx}", encoding="utf-8")
+        (p_dir / f"{p_jid}_summary_confidence_sample_{idx}.json").write_text(
+            json.dumps({"iptm": iptm_val, "ranking_score": iptm_val}),
+            encoding="utf-8",
+        )
+        (p_dir / f"{p_jid}_full_data_sample_{idx}.json").write_text(
+            json.dumps({"token_pair_pae": _make_pae_matrix(ipae_val, ipae_val)}),
+            encoding="utf-8",
+        )
+    p_job = cofold_screen.CofoldJobSpec(
+        job_id=p_jid,
+        candidate_id=cand.candidate_id,
+        target_id="YLS",
+        condition="target",
+        conformer_id="YLS_MD0",
+        is_wt=False,
+        peptide="YLSGLNYLV",
+        engine="protenix",
+        method=None,
+        groove_only=False,
+        include_b2m=True,
+        template_cif_path=None,
+        input_path=f"{p_jid}.json",
+        cdr3_alpha_range=cdr3a_rng,
+        cdr3_beta_range=cdr3b_rng,
+        chain_lengths=chain_lengths,
+    )
+    ev_px, _ = cofold_screen.score_completed_jobs(
+        [p_job], [cand], results_dir, manifest, targets_dir=targets_dir, sample_agg="median"
+    )
+    assert len(ev_px) == 1
+    assert ev_px[0].n_diffusion_samples == 3
+    assert ev_px[0].protenix_iptm == pytest.approx(0.86)
+    assert ev_px[0].target_cdr3_pep_ipae == pytest.approx(3.4)
+

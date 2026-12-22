@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import statistics
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,6 +19,7 @@ from typing import Any, Literal
 
 from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
 from matchmakers_tcr.pipelines.msa_cache import (
+    a3m_records_to_boltz_csv,
     parse_a3m_text,
     safe_gene_name,
     write_padded_candidate_a3m,
@@ -868,6 +871,23 @@ def prepare_cofold_jobs(
     b2m_u_a3m = _find_cached_msa(msa_root, ("b2m_unpaired.a3m",))
     b2m_p_a3m = _find_cached_msa(msa_root, ("b2m_paired.a3m",))
 
+    has_boltz_engine = any(eng in ENGINE_BOLTZ_CONFIGS for eng in engines)
+    if msa_root is not None and has_boltz_engine:
+        if hla_boltz_csv is None and hla_u_a3m is not None:
+            target_hla_csv = msa_root / "heavy.csv"
+            a3m_records_to_boltz_csv(
+                parse_a3m_text(hla_u_a3m.read_text(encoding="utf-8")),
+                target_hla_csv,
+            )
+            hla_boltz_csv = target_hla_csv
+        if b2m_boltz_csv is None and b2m_u_a3m is not None:
+            target_b2m_csv = msa_root / "b2m.csv"
+            a3m_records_to_boltz_csv(
+                parse_a3m_text(b2m_u_a3m.read_text(encoding="utf-8")),
+                target_b2m_csv,
+            )
+            b2m_boltz_csv = target_b2m_csv
+
     include_b2m = not groove_only
     require_protenix_msa = (
         "protenix" in engines
@@ -950,9 +970,13 @@ def prepare_cofold_jobs(
         cand_ap = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_alpha_paired.a3m",))
         cand_bu = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_beta_unpaired.a3m",))
         cand_bp = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_beta_paired.a3m",))
+        cand_a_csv = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_alpha.csv",))
+        cand_b_csv = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_beta.csv",))
 
-        if msa_root is not None and "protenix" in engines:
-            if cand_au is None and va_u is not None:
+        need_padded_a3m = "protenix" in engines or (has_boltz_engine and cand_a_csv is None)
+        need_padded_b3m = "protenix" in engines or (has_boltz_engine and cand_b_csv is None)
+        if msa_root is not None:
+            if need_padded_a3m and cand_au is None and va_u is not None:
                 v_recs = parse_a3m_text(va_u.read_text(encoding="utf-8"))
                 alpha_var = assemble_alpha(
                     cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, reference, include_constant=False
@@ -967,7 +991,7 @@ def prepare_cofold_jobs(
                     target_ap,
                 )
                 cand_au, cand_ap = target_au, target_ap
-            if cand_bu is None and vb_u is not None:
+            if need_padded_b3m and cand_bu is None and vb_u is not None:
                 v_recs = parse_a3m_text(vb_u.read_text(encoding="utf-8"))
                 beta_var = assemble_beta(
                     cand.V_beta, cand.CDR3_beta, cand.J_beta, reference, include_constant=False
@@ -982,6 +1006,25 @@ def prepare_cofold_jobs(
                     target_bp,
                 )
                 cand_bu, cand_bp = target_bu, target_bp
+
+            if has_boltz_engine:
+                if cand_a_csv is None and cand_au is not None:
+                    target_a_csv = msa_root / "chains" / f"{cand.candidate_id}_alpha.csv"
+                    a3m_records_to_boltz_csv(
+                        parse_a3m_text(cand_au.read_text(encoding="utf-8")),
+                        target_a_csv,
+                    )
+                    cand_a_csv = target_a_csv
+                if cand_b_csv is None and cand_bu is not None:
+                    target_b_csv = msa_root / "chains" / f"{cand.candidate_id}_beta.csv"
+                    a3m_records_to_boltz_csv(
+                        parse_a3m_text(cand_bu.read_text(encoding="utf-8")),
+                        target_b_csv,
+                    )
+                    cand_b_csv = target_b_csv
+
+        boltz_alpha_csv = cand_a_csv if cand_a_csv is not None else va_csv
+        boltz_beta_csv = cand_b_csv if cand_b_csv is not None else vb_csv
 
         if require_protenix_msa:
             missing_cand: list[str] = []
@@ -1025,8 +1068,8 @@ def prepare_cofold_jobs(
                         groove_only=groove_only,
                         hla_msa_path=hla_boltz_csv,
                         b2m_msa_path=b2m_boltz_csv,
-                        alpha_msa_path=va_csv,
-                        beta_msa_path=vb_csv,
+                        alpha_msa_path=boltz_alpha_csv,
+                        beta_msa_path=boltz_beta_csv,
                         template_cif_path=tmpl_cif,
                         template_force=tmpl_cif is not None,
                         use_msa_server=use_msa_server,
@@ -1961,6 +2004,7 @@ def evaluate_cofold_pair(
         protenix_delta_ipae=prot_delta_ipae,
         protenix_geom_pass=prot_geom_pass,
         protenix_tier0=prot_tier0,
+        n_diffusion_samples=_opt_int(target_metrics.get("n_diffusion_samples")),
         final_score=0.0,
         Rank=None,
     )
@@ -2948,6 +2992,100 @@ def export_validated_submission(
     return out_path, report
 
 
+_BOLTZ_MODEL_IDX_RE = re.compile(r"(?:^|_)model_(\d+)\.(?:cif|json|npz)$")
+_PROTENIX_SAMPLE_IDX_RE = re.compile(r"(?:^|_)sample_(\d+)\.(?:cif|json|npz)$")
+_MULTI_SAMPLE_AGG_KEYS: tuple[str, ...] = (
+    "iptm",
+    "cdr3_pep_ipae",
+    "cdr3a_pep_ipae",
+    "cdr3b_pep_ipae",
+    "tcr_pmhc_ipae",
+    "pep_tcr_pair_iptm",
+)
+
+
+def _index_files(paths: Iterable[Path], pattern: re.Pattern[str]) -> dict[int, Path]:
+    indexed: dict[int, Path] = {}
+    for p in sorted(paths):
+        m = pattern.search(p.name)
+        if m is not None:
+            idx = int(m.group(1))
+            indexed.setdefault(idx, p)
+    return indexed
+
+
+def _discover_job_samples(
+    job: CofoldJobSpec,
+    job_out: Path,
+) -> list[tuple[int, Path, Path | None, Path | None]]:
+    """Discover diffusion samples as sorted `(sample_idx, cif_path, conf_path, pae_path)` tuples."""
+    if not job_out.is_dir():
+        return []
+
+    if job.engine in ENGINE_BOLTZ_CONFIGS:
+        cif_by_idx = _index_files(job_out.glob("*_model_*.cif"), _BOLTZ_MODEL_IDX_RE)
+        conf_by_idx = _index_files(job_out.glob("confidence_*_model_*.json"), _BOLTZ_MODEL_IDX_RE)
+        pae_by_idx = _index_files(job_out.glob("pae_*_model_*.npz"), _BOLTZ_MODEL_IDX_RE)
+        for idx, p in _index_files(job_out.glob("*pae*_model_*.json"), _BOLTZ_MODEL_IDX_RE).items():
+            pae_by_idx.setdefault(idx, p)
+        if cif_by_idx:
+            first_idx = min(cif_by_idx)
+            if not conf_by_idx:
+                legacy_conf = sorted(job_out.glob("confidence_*.json"))
+                if legacy_conf:
+                    conf_by_idx[first_idx] = legacy_conf[0]
+            if not pae_by_idx:
+                legacy_pae = sorted(job_out.glob("pae_*.npz")) or sorted(
+                    job_out.glob("*pae*.json")
+                )
+                if legacy_pae:
+                    pae_by_idx[first_idx] = legacy_pae[0]
+            return [
+                (idx, cif_by_idx[idx], conf_by_idx.get(idx), pae_by_idx.get(idx))
+                for idx in sorted(cif_by_idx)
+            ]
+        return []
+
+    # Protenix sample discovery (`*sample_<idx>.*` with legacy `pae_<job_id>.npz` fallback for 0).
+    cif_by_idx = _index_files(job_out.glob("*sample_*.cif"), _PROTENIX_SAMPLE_IDX_RE)
+    if not cif_by_idx:
+        return []
+    conf_by_idx = _index_files(
+        job_out.glob("*summary_confidence_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
+    )
+    pae_by_idx = _index_files(job_out.glob("pae_*_sample_*.npz"), _PROTENIX_SAMPLE_IDX_RE)
+    for idx, p in _index_files(
+        job_out.glob("*pae*_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
+    ).items():
+        pae_by_idx.setdefault(idx, p)
+    for idx, p in _index_files(
+        job_out.glob("*full_data_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
+    ).items():
+        pae_by_idx.setdefault(idx, p)
+
+    if 0 in cif_by_idx and 0 not in pae_by_idx:
+        single_pae = job_out / f"pae_{job.job_id}.npz"
+        if single_pae.is_file():
+            pae_by_idx[0] = single_pae
+        else:
+            unindexed_pae = [
+                p
+                for p in sorted(job_out.glob("pae_*.npz"))
+                if _PROTENIX_SAMPLE_IDX_RE.search(p.name) is None
+            ]
+            if unindexed_pae:
+                pae_by_idx[0] = unindexed_pae[0]
+    if not conf_by_idx and len(cif_by_idx) == 1:
+        legacy_conf = sorted(job_out.glob("*summary_confidence_*.json"))
+        if legacy_conf:
+            conf_by_idx[min(cif_by_idx)] = legacy_conf[0]
+
+    return [
+        (idx, cif_by_idx[idx], conf_by_idx.get(idx), pae_by_idx.get(idx))
+        for idx in sorted(cif_by_idx)
+    ]
+
+
 def score_completed_jobs(
     jobs: Sequence[CofoldJobSpec],
     candidates: Sequence[DesignedCandidateRecord],
@@ -2956,8 +3094,14 @@ def score_completed_jobs(
     *,
     targets_dir: str | Path | None = None,
     contact_cutoff: float = 4.5,
+    sample_agg: Literal["model_0", "median", "mean"] = "median",
 ) -> tuple[list[EvaluatedCandidateRecord], list[AllConformerScoreRecord]]:
     """Aggregate finished co-fold prediction directories into evaluated & all-conformer records."""
+    if sample_agg not in ("model_0", "median", "mean"):
+        raise ValueError(
+            f"Unsupported sample_agg {sample_agg!r}; expected one of ('model_0', 'median', 'mean')."
+        )
+
     res_root = Path(results_dir)
     t_root = Path(targets_dir) if targets_dir else Path(manifest.local_cache_dir) / "targets"
     cand_by_id = {c.candidate_id: c for c in candidates}
@@ -2969,72 +3113,145 @@ def score_completed_jobs(
         if job.candidate_id not in cand_by_id:
             continue
         job_out = res_root / job.engine / job.job_id
-        cif_candidates = sorted(job_out.glob("*_model_*.cif")) or sorted(
-            job_out.glob("*sample_0.cif")
-        )
-        if not cif_candidates:
+        samples = _discover_job_samples(job, job_out)
+        if not samples:
             continue
-        cif_path = cif_candidates[0]
 
-        # Confidence JSON (Boltz-2 confidence_*.json or Protenix *summary_confidence_*.json).
-        conf_data: dict[str, Any] = {}
-        conf_matches = sorted(job_out.glob("confidence_*.json")) or sorted(
-            job_out.glob("*summary_confidence_*.json")
-        )
-        if conf_matches:
-            conf_data = json.loads(conf_matches[0].read_text(encoding="utf-8"))
+        n_samples = len(samples)
+        eval_samples = samples[:1] if (n_samples == 1 or sample_agg == "model_0") else samples
 
-        metrics: dict[str, Any] = {
-            "iptm": _opt_float(conf_data.get("iptm")),
-            "pep_tcr_pair_iptm": extract_pep_tcr_pair_iptm(
-                conf_data, include_b2m=job.include_b2m
-            ),
-            "ranking_score": _opt_float(
-                conf_data.get("confidence_score", conf_data.get("ranking_score"))
-            ),
-        }
-
-        # PAE matrix (optional if unavailable).
-        pae_matches = (
-            sorted(job_out.glob("pae_*.npz"))
-            or sorted(job_out.glob("*pae*.json"))
-            or sorted(job_out.glob("*full_data_sample_0.json"))
-        )
-        if pae_matches:
-            metrics.update(
-                extract_cdr3_pep_ipae(
-                    pae_matches[0],
-                    job.chain_lengths,
-                    job.cdr3_alpha_range,
-                    job.cdr3_beta_range,
+        per_sample: list[tuple[int, Path, dict[str, Any]]] = []
+        for idx, s_cif, s_conf, s_pae in eval_samples:
+            conf_data: dict[str, Any] = {}
+            if s_conf is not None:
+                conf_data = json.loads(s_conf.read_text(encoding="utf-8"))
+            s_metrics: dict[str, Any] = {
+                "iptm": _opt_float(conf_data.get("iptm")),
+                "pep_tcr_pair_iptm": extract_pep_tcr_pair_iptm(
+                    conf_data, include_b2m=job.include_b2m
+                ),
+                "ranking_score": _opt_float(
+                    conf_data.get("confidence_score", conf_data.get("ranking_score"))
+                ),
+            }
+            if s_pae is not None:
+                s_metrics.update(
+                    extract_cdr3_pep_ipae(
+                        s_pae,
+                        job.chain_lengths,
+                        job.cdr3_alpha_range,
+                        job.cdr3_beta_range,
+                    )
                 )
-            )
+            per_sample.append((idx, s_cif, s_metrics))
+
+        metrics: dict[str, Any] = dict(per_sample[0][2])
+        metrics["n_diffusion_samples"] = n_samples
+
+        if len(per_sample) > 1 and sample_agg in ("median", "mean"):
+            agg_fn = statistics.median if sample_agg == "median" else statistics.fmean
+            for key in _MULTI_SAMPLE_AGG_KEYS:
+                vals = [float(sm[key]) for _, _, sm in per_sample if sm.get(key) is not None]
+                if vals:
+                    metrics[key] = round(float(agg_fn(vals)), 6)
 
         # Docking geometry & peptide contact fraction on target complexes.
         if job.condition == "target":
-            geom = compute_cofold_geometry_and_contacts(
-                cif_path,
-                cdr3_alpha_range=job.cdr3_alpha_range,
-                cdr3_beta_range=job.cdr3_beta_range,
-                contact_cutoff=contact_cutoff,
-            )
-            metrics.update(geom.to_dict())
-
             tspec = manifest.targets[job.target_id]
-            nearest_id, nearest_rmsd, conf_rows = assign_induced_fit_conformer(
-                cif_path,
-                tspec,
-                t_root,
-                candidate_id=job.candidate_id,
-                eval_stage="cofold_induced_fit",
-                include_wt=True,
-                cofold_iptm=metrics.get("iptm"),
-                cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
-                engine=job.engine,
-            )
-            metrics["induced_fit_nearest_conformer"] = nearest_id
-            metrics["induced_fit_pep_rmsd"] = nearest_rmsd
-            all_conf_rows.extend(conf_rows)
+            if len(per_sample) == 1:
+                rep_cif = per_sample[0][1]
+                geom = compute_cofold_geometry_and_contacts(
+                    rep_cif,
+                    cdr3_alpha_range=job.cdr3_alpha_range,
+                    cdr3_beta_range=job.cdr3_beta_range,
+                    contact_cutoff=contact_cutoff,
+                )
+                metrics.update(geom.to_dict())
+
+                nearest_id, nearest_rmsd, conf_rows = assign_induced_fit_conformer(
+                    rep_cif,
+                    tspec,
+                    t_root,
+                    candidate_id=job.candidate_id,
+                    eval_stage="cofold_induced_fit",
+                    include_wt=True,
+                    cofold_iptm=metrics.get("iptm"),
+                    cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
+                    engine=job.engine,
+                )
+                metrics["induced_fit_nearest_conformer"] = nearest_id
+                metrics["induced_fit_pep_rmsd"] = nearest_rmsd
+                all_conf_rows.extend(conf_rows)
+            else:
+                cand = cand_by_id[job.candidate_id]
+                rep_cif = per_sample[0][1]
+                rep_geom: CofoldGeometryMetrics | None = None
+                fallback_geom: CofoldGeometryMetrics | None = None
+                passing_geoms: list[tuple[float, int, Path, CofoldGeometryMetrics]] = []
+                for idx, s_cif, s_metrics in per_sample:
+                    try:
+                        geom = compute_cofold_geometry_and_contacts(
+                            s_cif,
+                            cdr3_alpha_range=job.cdr3_alpha_range,
+                            cdr3_beta_range=job.cdr3_beta_range,
+                            contact_cutoff=contact_cutoff,
+                        )
+                    except ImportError:
+                        rep_geom = None
+                        fallback_geom = None
+                        passing_geoms.clear()
+                        break
+                    if fallback_geom is None:
+                        fallback_geom = geom
+                    tmp_rec = EvaluatedCandidateRecord(
+                        candidate_id=cand.candidate_id,
+                        target_id=cand.target_id,
+                        Epitope=cand.Epitope,
+                        V_alpha=cand.V_alpha,
+                        V_beta=cand.V_beta,
+                        CDR3_alpha=cand.CDR3_alpha,
+                        CDR3_beta=cand.CDR3_beta,
+                        J_alpha=cand.J_alpha,
+                        J_beta=cand.J_beta,
+                        design_conformer_id=cand.design_conformer_id,
+                        scaffold_id=cand.scaffold_id,
+                        crossing_angle_deg=geom.crossing_angle_deg,
+                        incident_angle_deg=geom.incident_angle_deg,
+                        canonical_polarity=geom.canonical_polarity,
+                        pep_contact_fraction=geom.pep_contact_fraction,
+                        tcr_com_x_A=geom.tcr_com_x_A,
+                        tcr_com_z_A=geom.tcr_com_z_A,
+                    )
+                    geom_ok, _ = passes_cofold_gates(
+                        tmp_rec, manifest.geometry_gates, require_wt_specificity=False
+                    )
+                    if geom_ok:
+                        s_iptm = s_metrics.get("iptm")
+                        score_key = -(float(s_iptm) if s_iptm is not None else -1.0)
+                        passing_geoms.append((score_key, idx, s_cif, geom))
+
+                if passing_geoms:
+                    passing_geoms.sort(key=lambda item: (item[0], item[1]))
+                    _, _, rep_cif, rep_geom = passing_geoms[0]
+                else:
+                    rep_geom = fallback_geom
+
+                if rep_geom is not None:
+                    metrics.update(rep_geom.to_dict())
+                    nearest_id, nearest_rmsd, conf_rows = assign_induced_fit_conformer(
+                        rep_cif,
+                        tspec,
+                        t_root,
+                        candidate_id=job.candidate_id,
+                        eval_stage="cofold_induced_fit",
+                        include_wt=True,
+                        cofold_iptm=metrics.get("iptm"),
+                        cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
+                        engine=job.engine,
+                    )
+                    metrics["induced_fit_nearest_conformer"] = nearest_id
+                    metrics["induced_fit_pep_rmsd"] = nearest_rmsd
+                    all_conf_rows.extend(conf_rows)
 
         elif job.condition.startswith("template:") and job.conformer_id is not None:
             all_conf_rows.append(

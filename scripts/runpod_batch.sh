@@ -11,8 +11,11 @@
 #   ENGINES, TARGETS, NO_DECOYS, USE_MSA_SERVER, GROOVE_ONLY, BOLTZ_CHUNK_SIZE,
 #   MAX_CANDIDATES_PER_TARGET, TEMPLATE_MATRIX, TEMPLATE_TOP_K, SKIP_PREPARE,
 #   RUN_SCORE, RUN_RANK_EXPORT, SUBMISSION_OUT, NUM_GPUS, POD_INDEX, NUM_PODS,
-#   PROGRESS_INTERVAL_SEC, SEED, DIFFUSION_SAMPLES, RECYCLING_STEPS, SAMPLING_STEPS,
-#   BOLTZ_CACHE, PROTENIX_ROOT_DIR
+#   PROGRESS_INTERVAL_SEC, SEED, DIFFUSION_SAMPLES, SAMPLE_AGG, RECYCLING_STEPS,
+#   SAMPLING_STEPS, BOLTZ_CACHE, PROTENIX_ROOT_DIR
+#
+# Tip: For top-300 Stage 3A-2 variance reduction with cached MSAs, set
+#   DIFFUSION_SAMPLES=3..5 (and SAMPLE_AGG=median, the default).
 
 set -euo pipefail
 
@@ -68,7 +71,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      sed -n '2,17p' "$0"
+      sed -n '2,20p' "$0"
       exit 0
       ;;
     *)
@@ -96,6 +99,7 @@ NUM_PODS="${NUM_PODS:-1}"
 PROGRESS_INTERVAL_SEC="${PROGRESS_INTERVAL_SEC:-60}"
 SEED="${SEED:-101}"
 DIFFUSION_SAMPLES="${DIFFUSION_SAMPLES:-1}"
+SAMPLE_AGG="${SAMPLE_AGG:-median}"
 RECYCLING_STEPS="${RECYCLING_STEPS:-3}"
 SAMPLING_STEPS="${SAMPLING_STEPS:-200}"
 
@@ -367,6 +371,7 @@ if [[ "${RUN_SCORE}" -eq 1 ]]; then
     --candidates-csv "${CANDIDATES_CSV}"
     --out-dir "${OUT_DIR}"
     --targets-dir "${TARGETS_DIR}"
+    --sample-agg "${SAMPLE_AGG}"
     --engines "${ENGINE_ARR[@]}"
   )
   if [[ -n "${TARGETS}" ]]; then

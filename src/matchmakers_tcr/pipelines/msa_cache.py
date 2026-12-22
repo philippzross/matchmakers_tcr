@@ -74,6 +74,47 @@ def format_a3m(records: Sequence[tuple[str, str]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def a3m_records_to_boltz_csv(
+    records: Sequence[tuple[str, str]],
+    out_csv: Path | str,
+    *,
+    max_hits: int = 4096,
+) -> int:
+    """Convert exact-length A3M records to Boltz-2 `key,sequence` CSV format.
+
+    Strips lowercase insertion characters so every sequence row has the exact query length:
+    query row uses key `0`, and up to `max_hits - 1` homolog rows use key `-1`.
+    Returns the total number of sequence rows written (including the query row).
+    """
+    if not records:
+        raise ValueError("Cannot convert empty A3M records to Boltz-2 CSV.")
+    if max_hits < 1:
+        raise ValueError(f"max_hits must be >= 1, got {max_hits}")
+
+    out_path = Path(out_csv)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    query_seq = _LOWER_RE.sub("", records[0][1])
+    qlen = len(query_seq)
+    lines: list[str] = ["key,sequence", f"0,{query_seq}"]
+    n_rows = 1
+
+    hits = [] if max_hits <= 1 else list(records[1:max_hits])
+    for _hdr, seq in hits:
+        aligned = _LOWER_RE.sub("", seq)
+        if len(aligned) != qlen:
+            raise ValueError(
+                f"A3M column mismatch converting to Boltz CSV {out_path.name}: "
+                f"got {len(aligned)}, expected {qlen}"
+            )
+        lines.append(f"-1,{aligned}")
+        n_rows += 1
+
+    with out_path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return n_rows
+
+
 def _http_post_form(url: str, data: dict[str, str], timeout: int = 60) -> dict[str, Any]:
     body = urllib.parse.urlencode(data).encode("utf-8")
     req = urllib.request.Request(
@@ -298,8 +339,9 @@ def build_candidate_msa_cache(
     mode: str = "env",
     delay_sec: float = 2.0,
     workers: int = 3,
+    emit_boltz_csv: bool = True,
 ) -> dict[str, Any]:
-    """Verify/fetch core & V-gene MSAs and emit exact-length candidate `.a3m` files."""
+    """Verify/fetch core & V-gene MSAs and emit exact-length candidate `.a3m` (and `.csv`) files."""
     reference = ref or load_reference()
     msa_root = Path(msa_dir)
     v_dir = msa_root / "v_genes"
@@ -310,6 +352,7 @@ def build_candidate_msa_cache(
 
     # 1. Verify (or fetch when fetch_missing=True) core HLA heavy & B2M A3Ms.
     core_files: dict[str, dict[str, Any]] = {}
+    core_recs: dict[str, list[tuple[str, str]]] = {}
     core_specs = [
         ("heavy_unpaired.a3m", "hla_a0201_heavy", manifest.hla_a0201_heavy_seq, False),
         ("heavy_paired.a3m", "hla_a0201_heavy", manifest.hla_a0201_heavy_seq, True),
@@ -332,12 +375,21 @@ def build_candidate_msa_cache(
             else:
                 recs = query_colabfold_msa(label, exp_seq, mode=mode)
                 path.write_text(format_a3m(recs), encoding="utf-8")
+        core_recs[fname] = recs
         core_files[fname] = {
             "n_seqs": len(recs),
             "seq_len": len(exp_seq),
             "bad_cols": 0,
             "cached": cached,
         }
+
+    if emit_boltz_csv:
+        a3m_records_to_boltz_csv(
+            core_recs["heavy_unpaired.a3m"], msa_root / "heavy.csv", max_hits=max_hits
+        )
+        a3m_records_to_boltz_csv(
+            core_recs["b2m_unpaired.a3m"], msa_root / "b2m.csv", max_hits=max_hits
+        )
 
     # 2. Verify (or fetch) unique germline TRAV/TRBV A3Ms.
     trav_genes = sorted({c.V_alpha for c in candidates})
@@ -412,7 +464,7 @@ def build_candidate_msa_cache(
     for pep in peptides:
         (pep_dir / f"{pep}.a3m").write_text(f">query\n{pep}\n", encoding="utf-8")
 
-    # 4. Emit exact-length candidate alpha/beta unpaired & paired A3Ms.
+    # 4. Emit exact-length candidate alpha/beta unpaired & paired A3Ms (and Boltz-2 CSVs).
     alpha_depths: list[int] = []
     beta_depths: list[int] = []
     for c in candidates:
@@ -422,22 +474,37 @@ def build_candidate_msa_cache(
         beta_var = assemble_beta(
             c.V_beta, c.CDR3_beta, c.J_beta, reference, include_constant=False
         )
+        au_path = chains_dir / f"{c.candidate_id}_alpha_unpaired.a3m"
+        ap_path = chains_dir / f"{c.candidate_id}_alpha_paired.a3m"
+        bu_path = chains_dir / f"{c.candidate_id}_beta_unpaired.a3m"
+        bp_path = chains_dir / f"{c.candidate_id}_beta_paired.a3m"
         a_info = write_padded_candidate_a3m(
             v_gene_cache[c.V_alpha],
             len(reference.trav[c.V_alpha]),
             alpha_var,
-            chains_dir / f"{c.candidate_id}_alpha_unpaired.a3m",
-            chains_dir / f"{c.candidate_id}_alpha_paired.a3m",
+            au_path,
+            ap_path,
             max_hits=max_hits,
         )
         b_info = write_padded_candidate_a3m(
             v_gene_cache[c.V_beta],
             len(reference.trbv[c.V_beta]),
             beta_var,
-            chains_dir / f"{c.candidate_id}_beta_unpaired.a3m",
-            chains_dir / f"{c.candidate_id}_beta_paired.a3m",
+            bu_path,
+            bp_path,
             max_hits=max_hits,
         )
+        if emit_boltz_csv:
+            a3m_records_to_boltz_csv(
+                parse_a3m_text(au_path.read_text(encoding="utf-8")),
+                chains_dir / f"{c.candidate_id}_alpha.csv",
+                max_hits=max_hits,
+            )
+            a3m_records_to_boltz_csv(
+                parse_a3m_text(bu_path.read_text(encoding="utf-8")),
+                chains_dir / f"{c.candidate_id}_beta.csv",
+                max_hits=max_hits,
+            )
         alpha_depths.append(int(a_info["n_unpaired"]))
         beta_depths.append(int(b_info["n_unpaired"]))
 
@@ -446,6 +513,7 @@ def build_candidate_msa_cache(
         "msa_dir": str(msa_root),
         "max_hits_per_chain": max_hits,
         "colabfold_mode": mode,
+        "emit_boltz_csv": emit_boltz_csv,
         "n_candidates": len(candidates),
         "peptides": peptides,
         "core_mhc_msas": core_files,
