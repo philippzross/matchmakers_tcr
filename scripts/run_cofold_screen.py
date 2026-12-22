@@ -11,6 +11,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 import shutil
@@ -29,19 +30,25 @@ from matchmakers_tcr.pipelines.cofold_screen import (  # noqa: E402
     ENGINE_BOLTZ_CONFIGS,
     SUPPORTED_ENGINES,
     CofoldJobSpec,
+    MultiEngineScoringConfig,
     build_boltz2_cli_command,
     build_protenix_cli_command,
     build_v_gene_msa_cache_plan,
     export_validated_submission,
     extract_protenix_pae_to_npz,
+    merge_multi_engine_records,
     prepare_cofold_jobs,
     score_completed_jobs,
+    select_multi_engine_portfolio,
     select_ranked_portfolio,
 )
 from matchmakers_tcr.pipelines.msa_cache import build_candidate_msa_cache  # noqa: E402
 from matchmakers_tcr.pipelines.schemas import (  # noqa: E402
     ALL_CONFORMER_SCORE_COLUMNS,
+    CORE_ALL_CONFORMER_COLUMNS,
+    CORE_EVALUATED_COLUMNS,
     EVALUATED_CANDIDATE_COLUMNS,
+    AllConformerScoreRecord,
     DesignedCandidateRecord,
     EvaluatedCandidateRecord,
     load_design_manifest,
@@ -803,6 +810,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output path for the validated competition submission CSV.",
     )
     parser.add_argument(
+        "--use-target-pool-multipliers",
+        action="store_true",
+        help=(
+            "Scale --max-candidates-per-target by each target's manifest "
+            "generation_multiplier during --mode prepare / run-local."
+        ),
+    )
+    parser.add_argument(
+        "--xray-evaluated-csv",
+        default=None,
+        help="Primary Boltz-2 X-ray evaluated_candidates.csv for multi-engine --mode rank-export.",
+    )
+    parser.add_argument(
+        "--md-evaluated-csv",
+        default=None,
+        help="Optional Boltz-2 MD evaluated_candidates.csv for multi-engine --mode rank-export.",
+    )
+    parser.add_argument(
+        "--decoy-evaluated-csv",
+        default=None,
+        help="Optional decoy evaluated_candidates.csv for multi-engine --mode rank-export.",
+    )
+    parser.add_argument(
+        "--decoy-metrics-json",
+        default=None,
+        help="Optional stage3b_decoy_interface_metrics.json for multi-engine --mode rank-export.",
+    )
+    parser.add_argument(
+        "--template-conformer-csv",
+        default=None,
+        help="Optional all_conformer_scores.csv with cofold_template rows for --mode rank-export.",
+    )
+    parser.add_argument(
+        "--protenix-evaluated-csv",
+        default=None,
+        help="Optional Protenix-MSA evaluated_candidates.csv for multi-engine --mode rank-export.",
+    )
+    parser.add_argument(
+        "--protenix-scope",
+        choices=["top50", "top100", "all", "none"],
+        default="top100",
+        help="Rank scope within each target where Protenix-MSA re-ranking is applied.",
+    )
+    parser.add_argument(
+        "--no-demote-cross-engine-geom-fail",
+        action="store_true",
+        help="Disable strict demotion of Protenix geometry failures behind passing peers.",
+    )
+    parser.add_argument(
+        "--master-metrics-out",
+        default=None,
+        help="Optional output CSV path for unified multi-engine audit metrics.",
+    )
+    parser.add_argument(
         "--write-msa-plan",
         action="store_true",
         help="Also emit v_gene_msa_cache_plan.json during --mode prepare.",
@@ -898,6 +959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             template_matrix=args.template_matrix,
             template_top_k=args.template_top_k,
             max_candidates_per_target=args.max_candidates_per_target,
+            use_target_pool_multipliers=args.use_target_pool_multipliers,
             use_msa_server=args.use_msa_server,
             protenix_model=args.protenix_model,
             allow_unsafe_protenix_single_seq=args.allow_unsafe_protenix_single_seq,
@@ -943,6 +1005,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 template_matrix=args.template_matrix,
                 template_top_k=args.template_top_k,
                 max_candidates_per_target=args.max_candidates_per_target,
+                use_target_pool_multipliers=args.use_target_pool_multipliers,
                 use_msa_server=args.use_msa_server,
                 protenix_model=args.protenix_model,
                 allow_unsafe_protenix_single_seq=args.allow_unsafe_protenix_single_seq,
@@ -1132,7 +1195,124 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     # mode == "rank-export"
-    records = read_records_csv(eval_csv, EvaluatedCandidateRecord, EVALUATED_CANDIDATE_COLUMNS)
+    if args.xray_evaluated_csv:
+        xray_records = read_records_csv(
+            args.xray_evaluated_csv, EvaluatedCandidateRecord, CORE_EVALUATED_COLUMNS
+        )
+        md_records = (
+            read_records_csv(
+                args.md_evaluated_csv, EvaluatedCandidateRecord, CORE_EVALUATED_COLUMNS
+            )
+            if args.md_evaluated_csv
+            else []
+        )
+        decoy_records = (
+            read_records_csv(
+                args.decoy_evaluated_csv, EvaluatedCandidateRecord, CORE_EVALUATED_COLUMNS
+            )
+            if args.decoy_evaluated_csv
+            else None
+        )
+        decoy_metrics_by_id = (
+            json.loads(Path(args.decoy_metrics_json).read_text(encoding="utf-8"))
+            if args.decoy_metrics_json
+            else None
+        )
+        template_rows = (
+            read_records_csv(
+                args.template_conformer_csv, AllConformerScoreRecord, CORE_ALL_CONFORMER_COLUMNS
+            )
+            if args.template_conformer_csv
+            else None
+        )
+        protenix_records = (
+            read_records_csv(
+                args.protenix_evaluated_csv, EvaluatedCandidateRecord, CORE_EVALUATED_COLUMNS
+            )
+            if args.protenix_evaluated_csv
+            else None
+        )
+        if args.targets:
+            wanted = set(args.targets)
+            xray_records = [r for r in xray_records if r.target_id in wanted]
+            md_records = [r for r in md_records if r.target_id in wanted]
+            if decoy_records is not None:
+                decoy_records = [r for r in decoy_records if r.target_id in wanted]
+            if template_rows is not None:
+                template_rows = [r for r in template_rows if r.target_id in wanted]
+            if protenix_records is not None:
+                protenix_records = [r for r in protenix_records if r.target_id in wanted]
+
+        me_cfg = MultiEngineScoringConfig(
+            demote_cross_engine_geom_fail=not args.no_demote_cross_engine_geom_fail,
+            protenix_rerank_scope=args.protenix_scope,
+        )
+        merged, meta_by_id = merge_multi_engine_records(
+            xray_records,
+            md_records,
+            decoy_records=decoy_records,
+            decoy_metrics_by_id=decoy_metrics_by_id,
+            template_rows=template_rows,
+            protenix_records=protenix_records,
+            gates=manifest.geometry_gates,
+            config=me_cfg,
+        )
+        ranked = select_multi_engine_portfolio(
+            merged,
+            manifest,
+            meta_by_id=meta_by_id,
+            config=me_cfg,
+            max_per_scaffold=args.max_per_scaffold,
+            max_per_v_pair=args.max_per_v_pair,
+        )
+        if args.master_metrics_out:
+            master_path = Path(args.master_metrics_out)
+            master_path.parent.mkdir(parents=True, exist_ok=True)
+            extra_cols = (
+                "portfolio_tier",
+                "portfolio_tier_label",
+                "xray_tier",
+                "md_tier",
+                "xray_score",
+                "md_score",
+                "decoy_evaluated",
+                "decoy_score",
+                "template_score",
+                "template_delta_iptm",
+                "dual_t0",
+                "boltz_score",
+                "protenix_evaluated",
+                "protenix_bonus",
+            )
+            fieldnames = list(EVALUATED_CANDIDATE_COLUMNS) + list(extra_cols)
+            with master_path.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fieldnames, lineterminator="\n")
+                writer.writeheader()
+                for rec in ranked:
+                    row = rec.to_csv_row()
+                    meta = meta_by_id.get(rec.candidate_id, {})
+                    for col in extra_cols:
+                        val = meta.get(col)
+                        if val is None:
+                            row[col] = ""
+                        elif isinstance(val, bool):
+                            row[col] = "true" if val else "false"
+                        elif isinstance(val, float):
+                            row[col] = f"{val:.6g}"
+                        else:
+                            row[col] = str(val)
+                    writer.writerow(row)
+        sub_path, report = export_validated_submission(
+            ranked,
+            manifest,
+            args.submission_out,
+            evaluated_csv_path=Path(args.evaluated_csv) if args.evaluated_csv else None,
+        )
+        print(report.format_text())
+        print(f"Submission written to: {sub_path}")
+        return 0 if report.is_valid else 1
+
+    records = read_records_csv(eval_csv, EvaluatedCandidateRecord, CORE_EVALUATED_COLUMNS)
     if args.targets:
         wanted = set(args.targets)
         records = [r for r in records if r.target_id in wanted]

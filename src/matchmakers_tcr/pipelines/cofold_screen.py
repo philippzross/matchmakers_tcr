@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
 from matchmakers_tcr.pipelines.msa_cache import (
@@ -244,6 +244,34 @@ class CofoldGeometryMetrics:
             "tcr_com_z_A": self.tcr_com_z_A,
             "pep_hbonds": self.pep_hbonds,
         }
+
+
+MULTI_ENGINE_TIER_LABELS: dict[int, str] = {
+    0: "DUAL_T0",
+    1: "BOTH_GEOM_ANY_T0_DECOY",
+    2: "BOTH_GEOM_ANY_T0",
+    3: "BOTH_GEOM_T1",
+    4: "SINGLE_OR_GEOM_FAIL",
+}
+
+
+@dataclass(frozen=True)
+class MultiEngineScoringConfig:
+    """Weights and guardrails for multi-engine consensus scoring and portfolio re-ranking."""
+
+    xray_weight: float = 0.55
+    md_weight: float = 0.45
+    decoy_ipae_weight: float = 1.2
+    decoy_pair_iptm_weight: float = 8.0
+    template_ipae_weight: float = 0.8
+    protenix_iptm_weight: float = 3.0
+    protenix_delta_ipae_weight: float = 0.45
+    protenix_delta_iptm_weight: float = 12.0
+    triple_t0_bonus: float = 2.5
+    protenix_t0_bonus: float = 1.5
+    demote_cross_engine_geom_fail: bool = True
+    protenix_geom_fail_penalty: float = -12.0
+    protenix_rerank_scope: Literal["top50", "top100", "all", "none"] = "top100"
 
 
 # ---------------------------------------------------------------------------
@@ -734,6 +762,8 @@ def prepare_cofold_jobs(
     template_matrix: bool = False,
     template_top_k: int = 20,
     max_candidates_per_target: int | None = None,
+    max_candidates_by_target: Mapping[str, int] | None = None,
+    use_target_pool_multipliers: bool = False,
     use_msa_server: bool = False,
     protenix_model: str = "protenix_base_default_v1.0.0",
     allow_unsafe_protenix_single_seq: bool = False,
@@ -755,8 +785,21 @@ def prepare_cofold_jobs(
     for cand in candidates:
         by_target.setdefault(cand.target_id, []).append(cand)
     selected: list[DesignedCandidateRecord] = []
-    for group in by_target.values():
-        if max_candidates_per_target is None:
+    for tid, group in by_target.items():
+        if max_candidates_by_target is not None and tid in max_candidates_by_target:
+            cap: int | None = int(max_candidates_by_target[tid])
+        elif (
+            use_target_pool_multipliers
+            and max_candidates_per_target is not None
+            and tid in manifest.targets
+        ):
+            cap = max(
+                1, round(max_candidates_per_target * manifest.targets[tid].generation_multiplier)
+            )
+        else:
+            cap = max_candidates_per_target
+
+        if cap is None:
             selected.extend(
                 sorted(group, key=lambda c: (-c.composite_gen_score, c.candidate_id))
             )
@@ -774,10 +817,10 @@ def prepare_cofold_jobs(
         scaffold_counts: Counter[str] = Counter()
 
         # Primary pass: round-robin across conformers with soft cap of 2 per scaffold_id.
-        while len(picked) < max_candidates_per_target:
+        while len(picked) < cap:
             made_progress = False
             for conf_id in conf_keys:
-                if len(picked) >= max_candidates_per_target:
+                if len(picked) >= cap:
                     break
                 for cand in by_conf[conf_id]:
                     if cand.candidate_id in picked_ids:
@@ -793,10 +836,10 @@ def prepare_cofold_jobs(
                 break
 
         # Backfill pass: fill remaining slots round-robin without scaffold cap.
-        while len(picked) < max_candidates_per_target:
+        while len(picked) < cap:
             made_progress = False
             for conf_id in conf_keys:
-                if len(picked) >= max_candidates_per_target:
+                if len(picked) >= cap:
                     break
                 for cand in by_conf[conf_id]:
                     if cand.candidate_id in picked_ids:
@@ -2019,13 +2062,15 @@ def _candidate_tier(record: EvaluatedCandidateRecord, gates: GeometryGates) -> i
     return 2
 
 
-def compute_final_score(
+def _continuous_single_engine_score(
     record: EvaluatedCandidateRecord,
-    *,
     gates: GeometryGates | None = None,
     weights: Mapping[str, float] | None = None,
+    *,
+    include_decoy: bool = True,
+    include_protenix: bool = True,
 ) -> float:
-    """Compute composite ranking score (higher is better) with monotonic gate-tier separation."""
+    """Compute continuous single-engine score (excluding monotonic gate-tier offsets)."""
     g = gates or GeometryGates()
     w = dict(DEFAULT_FINAL_SCORE_WEIGHTS)
     if weights:
@@ -2041,13 +2086,16 @@ def compute_final_score(
         score += w["delta_ipae"] * (_clamp(record.delta_ipae_wt_minus_target, -10.0, 10.0) / 5.0)
     if record.delta_iptm_target_minus_wt is not None:
         score += w["delta_iptm"] * _clamp(record.delta_iptm_target_minus_wt, -1.0, 1.0)
-    if record.delta_decoy_ipae is not None or record.delta_decoy_pair_iptm is not None:
-        if record.delta_decoy_ipae is not None:
-            score += w["delta_decoy_ipae"] * (_clamp(record.delta_decoy_ipae, -4.0, 4.0) / 2.0)
-        if record.delta_decoy_pair_iptm is not None:
-            score += w["delta_decoy_pair_iptm"] * _clamp(record.delta_decoy_pair_iptm, -0.15, 0.15)
-    elif record.decoy_max_iptm is not None:
-        score -= w["decoy_penalty"] * max(0.0, record.decoy_max_iptm - 0.5)
+    if include_decoy:
+        if record.delta_decoy_ipae is not None or record.delta_decoy_pair_iptm is not None:
+            if record.delta_decoy_ipae is not None:
+                score += w["delta_decoy_ipae"] * (_clamp(record.delta_decoy_ipae, -4.0, 4.0) / 2.0)
+            if record.delta_decoy_pair_iptm is not None:
+                score += w["delta_decoy_pair_iptm"] * _clamp(
+                    record.delta_decoy_pair_iptm, -0.15, 0.15
+                )
+        elif record.decoy_max_iptm is not None:
+            score -= w["decoy_penalty"] * max(0.0, record.decoy_max_iptm - 0.5)
     if record.pep_contact_fraction is not None:
         score += w["pep_contact_fraction"] * _clamp(record.pep_contact_fraction, 0.0, 1.0)
     if record.crossing_angle_deg is not None and w["crossing_angle_penalty"] != 0.0:
@@ -2087,12 +2135,25 @@ def compute_final_score(
             (record.cdr3b_hydrophobic_frac - 0.42) / 0.15, 0.0, 1.5
         )
 
-    if record.protenix_iptm is not None:
-        score += w["protenix_iptm"] * record.protenix_iptm
-    if record.protenix_delta_ipae is not None:
-        score += w["protenix_delta_ipae"] * (
-            _clamp(record.protenix_delta_ipae, -10.0, 10.0) / 5.0
-        )
+    if include_protenix:
+        if record.protenix_iptm is not None:
+            score += w["protenix_iptm"] * record.protenix_iptm
+        if record.protenix_delta_ipae is not None:
+            score += w["protenix_delta_ipae"] * (
+                _clamp(record.protenix_delta_ipae, -10.0, 10.0) / 5.0
+            )
+    return score
+
+
+def compute_final_score(
+    record: EvaluatedCandidateRecord,
+    *,
+    gates: GeometryGates | None = None,
+    weights: Mapping[str, float] | None = None,
+) -> float:
+    """Compute composite ranking score (higher is better) with monotonic gate-tier separation."""
+    g = gates or GeometryGates()
+    score = _continuous_single_engine_score(record, g, weights)
 
     # Apply explicit tier offset so clean specific hits always outrank fallbacks.
     tier = _candidate_tier(record, g)
@@ -2265,6 +2326,579 @@ def select_ranked_portfolio(
                 pool,
                 tspec,
                 gates,
+                target_cap=target_cap,
+                guar_cap=guar_cap,
+                max_per_scaffold=max_per_scaffold,
+                max_per_v_pair=max_per_v_pair,
+            )
+        )
+
+    return all_selected
+
+
+def summarize_template_matrix(
+    all_conf_rows: Sequence[AllConformerScoreRecord],
+) -> dict[str, dict[str, float | None]]:
+    """Summarize template-conditioned cross-matrix scores per candidate.
+
+    Filters rows where `eval_stage == "cofold_template"` (or contains `"template"`).
+    Positive `template_delta_ipae` (`min_wt_ipae - min_mut_ipae`) indicates the mutant
+    achieves lower interface PAE than every WT conformer; positive `template_delta_iptm`
+    (`max_mut_iptm - max_wt_iptm`) indicates higher mutant confidence than every WT conformer.
+    """
+    grouped: dict[str, dict[str, list[float]]] = {}
+    for row in all_conf_rows:
+        stage = row.eval_stage.strip().lower()
+        if stage != "cofold_template" and "template" not in stage:
+            continue
+        bucket = grouped.setdefault(
+            row.candidate_id,
+            {"mut_ipae": [], "wt_ipae": [], "mut_iptm": [], "wt_iptm": []},
+        )
+        prefix = "wt" if row.is_wt else "mut"
+        if row.cofold_cdr3_pep_ipae is not None:
+            bucket[f"{prefix}_ipae"].append(float(row.cofold_cdr3_pep_ipae))
+        if row.cofold_iptm is not None:
+            bucket[f"{prefix}_iptm"].append(float(row.cofold_iptm))
+
+    summary: dict[str, dict[str, float | None]] = {}
+    for cid, vals in grouped.items():
+        mut_ipaes = vals["mut_ipae"]
+        wt_ipaes = vals["wt_ipae"]
+        mut_iptms = vals["mut_iptm"]
+        wt_iptms = vals["wt_iptm"]
+
+        min_mut_ipae = round(min(mut_ipaes), 4) if mut_ipaes else None
+        min_wt_ipae = round(min(wt_ipaes), 4) if wt_ipaes else None
+        delta_ipae = (
+            round(min(wt_ipaes) - min(mut_ipaes), 4) if (mut_ipaes and wt_ipaes) else None
+        )
+        max_mut_iptm = round(max(mut_iptms), 4) if mut_iptms else None
+        max_wt_iptm = round(max(wt_iptms), 4) if wt_iptms else None
+        delta_iptm = (
+            round(max(mut_iptms) - max(wt_iptms), 4) if (mut_iptms and wt_iptms) else None
+        )
+        summary[cid] = {
+            "tmpl_min_mut_ipae": min_mut_ipae,
+            "tmpl_min_wt_ipae": min_wt_ipae,
+            "template_delta_ipae": delta_ipae,
+            "tmpl_max_mut_iptm": max_mut_iptm,
+            "tmpl_max_wt_iptm": max_wt_iptm,
+            "template_delta_iptm": delta_iptm,
+        }
+    return summary
+
+
+def merge_multi_engine_records(
+    xray_records: Sequence[EvaluatedCandidateRecord],
+    md_records: Sequence[EvaluatedCandidateRecord] = (),
+    *,
+    decoy_records: Sequence[EvaluatedCandidateRecord] | None = None,
+    decoy_metrics_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    template_rows: Sequence[AllConformerScoreRecord] | None = None,
+    protenix_records: Sequence[EvaluatedCandidateRecord] | None = None,
+    gates: GeometryGates | None = None,
+    config: MultiEngineScoringConfig | None = None,
+) -> tuple[list[EvaluatedCandidateRecord], dict[str, dict[str, Any]]]:
+    """Merge X-ray, MD, decoy, template-matrix, and Protenix-MSA candidate records.
+
+    Stores Boltz-only multi-engine consensus score (`continuous_boltz_score - 100 * tier`) in
+    `rec.final_score` and stores `protenix_bonus` separately in `meta_by_id[candidate_id]` so
+    `select_multi_engine_portfolio` can apply Protenix re-ranking strictly within
+    `config.protenix_rerank_scope` without introducing missing-data bias on unscored ranks.
+    """
+    g = gates or GeometryGates()
+    cfg = config or MultiEngineScoringConfig()
+
+    xray_by_id = {r.candidate_id: r for r in xray_records}
+    md_by_id = {r.candidate_id: r for r in md_records}
+    decoy_rec_by_id = {r.candidate_id: r for r in (decoy_records or ())}
+    decoy_json_by_id = dict(decoy_metrics_by_id or {})
+    tmpl_by_id = summarize_template_matrix(template_rows) if template_rows else {}
+    prot_by_id = {r.candidate_id: r for r in (protenix_records or ())}
+
+    has_md_cohort = len(md_by_id) > 0
+
+    ordered_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for r in xray_records:
+        if r.candidate_id not in seen_ids:
+            ordered_ids.append(r.candidate_id)
+            seen_ids.add(r.candidate_id)
+    for r in md_records:
+        if r.candidate_id not in seen_ids:
+            ordered_ids.append(r.candidate_id)
+            seen_ids.add(r.candidate_id)
+
+    merged: list[EvaluatedCandidateRecord] = []
+    meta_by_id: dict[str, dict[str, Any]] = {}
+
+    for cid in ordered_ids:
+        xr = xray_by_id.get(cid)
+        md = md_by_id.get(cid)
+        base = xr if xr is not None else md
+        assert base is not None
+
+        xray_score = (
+            _continuous_single_engine_score(
+                xr, g, include_decoy=False, include_protenix=False
+            )
+            if xr is not None
+            else None
+        )
+        md_score = (
+            _continuous_single_engine_score(
+                md, g, include_decoy=False, include_protenix=False
+            )
+            if md is not None
+            else None
+        )
+        xray_tier = _candidate_tier(xr, g) if xr is not None else None
+        md_tier = _candidate_tier(md, g) if md is not None else None
+
+        if xray_score is not None and md_score is not None:
+            w_sum = cfg.xray_weight + cfg.md_weight
+            if w_sum > 0.0:
+                boltz_cont = (
+                    cfg.xray_weight * xray_score + cfg.md_weight * md_score
+                ) / w_sum
+            else:
+                boltz_cont = 0.5 * (xray_score + md_score)
+        elif xray_score is not None:
+            boltz_cont = xray_score
+        elif md_score is not None:
+            boltz_cont = md_score
+        else:
+            boltz_cont = 0.0
+
+        # Interface decoy metrics (from decoy_records, decoy_metrics_by_id, or base fields).
+        dec_rec = decoy_rec_by_id.get(cid)
+        dec_json = decoy_json_by_id.get(cid)
+
+        decoy_max_iptm = base.decoy_max_iptm
+        decoy_min_ipae = base.decoy_min_cdr3_pep_ipae
+        delta_decoy_ipae = base.delta_decoy_ipae
+        decoy_max_pair_iptm = base.decoy_max_pep_tcr_iptm
+        delta_decoy_pair_iptm = base.delta_decoy_pair_iptm
+
+        if dec_rec is not None:
+            if dec_rec.decoy_max_iptm is not None:
+                decoy_max_iptm = dec_rec.decoy_max_iptm
+            if dec_rec.decoy_min_cdr3_pep_ipae is not None:
+                decoy_min_ipae = dec_rec.decoy_min_cdr3_pep_ipae
+            if dec_rec.delta_decoy_ipae is not None:
+                delta_decoy_ipae = dec_rec.delta_decoy_ipae
+            if dec_rec.decoy_max_pep_tcr_iptm is not None:
+                decoy_max_pair_iptm = dec_rec.decoy_max_pep_tcr_iptm
+            if dec_rec.delta_decoy_pair_iptm is not None:
+                delta_decoy_pair_iptm = dec_rec.delta_decoy_pair_iptm
+
+        if dec_json is not None:
+            if dec_json.get("decoy_min_ipae") is not None:
+                decoy_min_ipae = _opt_float(dec_json.get("decoy_min_ipae"))
+            elif dec_json.get("decoy_min_cdr3_pep_ipae") is not None:
+                decoy_min_ipae = _opt_float(dec_json.get("decoy_min_cdr3_pep_ipae"))
+            if dec_json.get("delta_decoy_ipae") is not None:
+                delta_decoy_ipae = _opt_float(dec_json.get("delta_decoy_ipae"))
+            if dec_json.get("decoy_max_pair_iptm") is not None:
+                decoy_max_pair_iptm = _opt_float(dec_json.get("decoy_max_pair_iptm"))
+            elif dec_json.get("decoy_max_pep_tcr_iptm") is not None:
+                decoy_max_pair_iptm = _opt_float(dec_json.get("decoy_max_pep_tcr_iptm"))
+            if dec_json.get("delta_decoy_pair_iptm") is not None:
+                delta_decoy_pair_iptm = _opt_float(dec_json.get("delta_decoy_pair_iptm"))
+            if dec_json.get("decoy_max_iptm") is not None:
+                decoy_max_iptm = _opt_float(dec_json.get("decoy_max_iptm"))
+            else:
+                dec_iptms = [
+                    v
+                    for key in ("decoy_3rew_iptm", "decoy_7zuc_iptm")
+                    if (v := _opt_float(dec_json.get(key))) is not None
+                ]
+                if dec_iptms:
+                    decoy_max_iptm = max(dec_iptms)
+
+        decoy_evaluated = bool(
+            dec_rec is not None
+            or dec_json is not None
+            or decoy_min_ipae is not None
+            or delta_decoy_ipae is not None
+            or decoy_max_iptm is not None
+        )
+        decoy_score = 0.0
+        if delta_decoy_ipae is not None:
+            decoy_score += cfg.decoy_ipae_weight * (_clamp(delta_decoy_ipae, -4.0, 4.0) / 2.0)
+        if delta_decoy_pair_iptm is not None:
+            decoy_score += cfg.decoy_pair_iptm_weight * _clamp(
+                delta_decoy_pair_iptm, -0.15, 0.15
+            )
+
+        # Template-matrix specificity term.
+        tmpl_info = tmpl_by_id.get(cid)
+        template_delta_ipae = (
+            tmpl_info["template_delta_ipae"]
+            if tmpl_info is not None and tmpl_info.get("template_delta_ipae") is not None
+            else base.template_delta_ipae
+        )
+        template_score = (
+            cfg.template_ipae_weight * (_clamp(template_delta_ipae, -4.0, 4.0) / 2.0)
+            if template_delta_ipae is not None
+            else 0.0
+        )
+
+        # Multi-engine Boltz-2 portfolio tier.
+        if not has_md_cohort:
+            dual_t0 = xray_tier == 0
+            if xray_tier == 0:
+                portfolio_tier = 0
+            elif xray_tier == 1:
+                portfolio_tier = 3
+            else:
+                portfolio_tier = 4
+        elif xray_tier is not None and md_tier is not None:
+            dual_t0 = xray_tier == 0 and md_tier == 0
+            if dual_t0:
+                portfolio_tier = 0
+            elif xray_tier <= 1 and md_tier <= 1 and (xray_tier == 0 or md_tier == 0):
+                portfolio_tier = 1 if decoy_evaluated else 2
+            elif xray_tier == 1 and md_tier == 1:
+                portfolio_tier = 3
+            else:
+                portfolio_tier = 4
+        else:
+            dual_t0 = False
+            portfolio_tier = 4
+
+        boltz_cont_total = boltz_cont + decoy_score + template_score
+        boltz_score = round(boltz_cont_total - 100.0 * portfolio_tier, 6)
+
+        # Protenix-MSA orthogonal confirmation (stored as bonus for within-scope re-ranking).
+        px = prot_by_id.get(cid)
+        prot_iptm: float | None = base.protenix_iptm
+        prot_wt_iptm: float | None = base.protenix_wt_iptm
+        prot_d_ipae: float | None = base.protenix_delta_ipae
+        prot_d_iptm: float | None = base.protenix_delta_iptm
+        prot_geom_pass: bool | None = base.protenix_geom_pass
+        prot_tier0: bool | None = base.protenix_tier0
+        triple_t0: bool | None = base.triple_engine_t0
+        protenix_bonus = 0.0
+
+        if px is not None:
+            prot_iptm = px.protenix_iptm if px.protenix_iptm is not None else px.target_iptm
+            prot_wt_iptm = px.protenix_wt_iptm if px.protenix_wt_iptm is not None else px.wt_iptm
+            prot_d_ipae = (
+                px.protenix_delta_ipae
+                if px.protenix_delta_ipae is not None
+                else px.delta_ipae_wt_minus_target
+            )
+            if px.protenix_delta_iptm is not None:
+                prot_d_iptm = px.protenix_delta_iptm
+            elif px.delta_iptm_target_minus_wt is not None:
+                prot_d_iptm = px.delta_iptm_target_minus_wt
+            elif prot_iptm is not None and prot_wt_iptm is not None:
+                prot_d_iptm = round(prot_iptm - prot_wt_iptm, 4)
+
+            if px.protenix_geom_pass is not None:
+                prot_geom_pass = px.protenix_geom_pass
+            elif any(
+                getattr(px, k) is not None
+                for k in (
+                    "crossing_angle_deg",
+                    "incident_angle_deg",
+                    "pep_contact_fraction",
+                    "tcr_com_x_A",
+                    "tcr_com_z_A",
+                )
+            ):
+                prot_geom_pass, _ = passes_cofold_gates(px, g, require_wt_specificity=False)
+
+            if px.protenix_tier0 is not None:
+                prot_tier0 = px.protenix_tier0
+            elif (
+                prot_geom_pass is not None
+                and prot_d_ipae is not None
+                and prot_d_iptm is not None
+            ):
+                prot_tier0 = bool(
+                    prot_geom_pass and prot_d_ipae > 0.0 and prot_d_iptm > 0.0
+                )
+
+            if prot_tier0 is not None:
+                triple_t0 = bool(dual_t0 and prot_tier0)
+
+            term_iptm = (
+                cfg.protenix_iptm_weight * (prot_iptm - 0.80)
+                if prot_iptm is not None
+                else 0.0
+            )
+            term_dipae = (
+                cfg.protenix_delta_ipae_weight * _clamp(prot_d_ipae, -4.0, 6.0)
+                if prot_d_ipae is not None
+                else 0.0
+            )
+            term_diptm = (
+                cfg.protenix_delta_iptm_weight * _clamp(prot_d_iptm, -0.08, 0.10)
+                if prot_d_iptm is not None
+                else 0.0
+            )
+            if triple_t0:
+                tier_bonus = cfg.triple_t0_bonus
+            elif prot_tier0:
+                tier_bonus = cfg.protenix_t0_bonus
+            elif prot_geom_pass is False:
+                tier_bonus = cfg.protenix_geom_fail_penalty
+            else:
+                tier_bonus = 0.0
+            protenix_bonus = round(term_iptm + term_dipae + term_diptm + tier_bonus, 6)
+
+        rec = _replace_record(
+            base,
+            decoy_max_iptm=decoy_max_iptm,
+            decoy_min_cdr3_pep_ipae=decoy_min_ipae,
+            delta_decoy_ipae=delta_decoy_ipae,
+            decoy_max_pep_tcr_iptm=decoy_max_pair_iptm,
+            delta_decoy_pair_iptm=delta_decoy_pair_iptm,
+            template_delta_ipae=template_delta_ipae,
+            protenix_iptm=prot_iptm,
+            protenix_wt_iptm=prot_wt_iptm,
+            protenix_delta_ipae=prot_d_ipae,
+            protenix_delta_iptm=prot_d_iptm,
+            protenix_geom_pass=prot_geom_pass,
+            protenix_tier0=prot_tier0,
+            triple_engine_t0=triple_t0,
+            final_score=boltz_score,
+            Rank=None,
+        )
+        merged.append(rec)
+        meta_by_id[cid] = {
+            "portfolio_tier": portfolio_tier,
+            "portfolio_tier_label": MULTI_ENGINE_TIER_LABELS[portfolio_tier],
+            "xray_tier": xray_tier,
+            "md_tier": md_tier,
+            "xray_score": round(xray_score, 6) if xray_score is not None else None,
+            "md_score": round(md_score, 6) if md_score is not None else None,
+            "decoy_evaluated": decoy_evaluated,
+            "decoy_score": round(decoy_score, 6),
+            "template_score": round(template_score, 6),
+            "template_delta_iptm": (
+                tmpl_info.get("template_delta_iptm") if tmpl_info is not None else None
+            ),
+            "dual_t0": dual_t0,
+            "boltz_score": boltz_score,
+            "protenix_evaluated": px is not None,
+            "protenix_geom_pass": prot_geom_pass,
+            "protenix_tier0": prot_tier0,
+            "triple_engine_t0": triple_t0,
+            "protenix_bonus": protenix_bonus,
+        }
+
+    return merged, meta_by_id
+
+
+def _select_multi_engine_portfolio_for_target(
+    records: Sequence[EvaluatedCandidateRecord],
+    tspec: TargetDesignSpec,
+    gates: GeometryGates,
+    cfg: MultiEngineScoringConfig,
+    *,
+    meta_by_id: Mapping[str, Mapping[str, Any]] | None,
+    target_cap: int,
+    guar_cap: int,
+    max_per_scaffold: int,
+    max_per_v_pair: int,
+) -> list[EvaluatedCandidateRecord]:
+    def _portfolio_tier(rec: EvaluatedCandidateRecord) -> int:
+        if meta_by_id and rec.candidate_id in meta_by_id:
+            raw_t = meta_by_id[rec.candidate_id].get("portfolio_tier")
+            if raw_t is not None:
+                return int(raw_t)
+        single_t = _candidate_tier(rec, gates)
+        return 0 if single_t == 0 else (3 if single_t == 1 else 4)
+
+    def _boltz_score(rec: EvaluatedCandidateRecord) -> float:
+        if meta_by_id and rec.candidate_id in meta_by_id:
+            raw_s = meta_by_id[rec.candidate_id].get("boltz_score")
+            if raw_s is not None:
+                return float(raw_s)
+        return float(rec.final_score)
+
+    weighted_basins = set(tspec.portfolio_weights)
+
+    # Deduplicate exact (V_alpha, V_beta, CDR3_alpha, CDR3_beta, J_alpha, J_beta) tuples.
+    best_by_key: dict[tuple[str, ...], EvaluatedCandidateRecord] = {}
+    for rec in records:
+        key = _tcr_design_key(rec)
+        prev = best_by_key.get(key)
+        cur_rank_key = (
+            -_portfolio_tier(rec),
+            _boltz_score(rec),
+            -len(rec.candidate_id),
+            rec.candidate_id,
+        )
+        if prev is None or cur_rank_key > (
+            -_portfolio_tier(prev),
+            _boltz_score(prev),
+            -len(prev.candidate_id),
+            prev.candidate_id,
+        ):
+            best_by_key[key] = rec
+
+    pool = sorted(
+        best_by_key.values(),
+        key=lambda r: (_portfolio_tier(r), -_boltz_score(r), r.candidate_id),
+    )
+    by_tier: dict[int, list[EvaluatedCandidateRecord]] = {t: [] for t in range(5)}
+    for r in pool:
+        by_tier.setdefault(_portfolio_tier(r), []).append(r)
+
+    chosen: list[EvaluatedCandidateRecord] = []
+    chosen_ids: set[str] = set()
+    scaffold_counts: Counter[str] = Counter()
+    v_pair_counts: Counter[tuple[str, str]] = Counter()
+    basin_counts: Counter[str] = Counter()
+
+    def _try_pick(rec: EvaluatedCandidateRecord, *, enforce_caps: bool) -> bool:
+        if rec.candidate_id in chosen_ids:
+            return False
+        if enforce_caps:
+            if scaffold_counts[rec.scaffold_id] >= max_per_scaffold:
+                return False
+            if v_pair_counts[(rec.V_alpha, rec.V_beta)] >= max_per_v_pair:
+                return False
+        chosen.append(rec)
+        chosen_ids.add(rec.candidate_id)
+        scaffold_counts[rec.scaffold_id] += 1
+        v_pair_counts[(rec.V_alpha, rec.V_beta)] += 1
+        basin_counts[_record_basin(rec, weighted_basins)] += 1
+        return True
+
+    def _fill_stage(stage_target: int) -> None:
+        if len(chosen) >= stage_target:
+            return
+        stage_quotas = _allocate_basin_quotas(stage_target, tspec.portfolio_weights)
+
+        # Primary pass: honor target basin quotas strictly across tiers 0..4.
+        if stage_quotas:
+            for enforce_caps in (True, False):
+                if len(chosen) >= stage_target:
+                    break
+                for tier in sorted(by_tier):
+                    tier_pool = by_tier[tier]
+                    if not tier_pool:
+                        continue
+                    for basin, quota in stage_quotas.items():
+                        for rec in tier_pool:
+                            if len(chosen) >= stage_target or basin_counts[basin] >= quota:
+                                break
+                            if _record_basin(rec, weighted_basins) == basin:
+                                _try_pick(rec, enforce_caps=enforce_caps)
+
+        # Backfill pass: if any basin ran dry (or no weights given), fill in strict tier order.
+        for enforce_caps in (True, False):
+            if len(chosen) >= stage_target:
+                break
+            for tier in sorted(by_tier):
+                for rec in by_tier[tier]:
+                    if len(chosen) >= stage_target:
+                        break
+                    _try_pick(rec, enforce_caps=enforce_caps)
+
+    # Independently balance Ranks 1..guar_cap and then Ranks guar_cap+1..target_cap.
+    _fill_stage(guar_cap)
+    if target_cap > guar_cap:
+        _fill_stage(target_cap)
+
+    # Apply within-scope Protenix-MSA re-ranking strictly inside the first `scope` picks.
+    if cfg.protenix_rerank_scope == "top50":
+        scope = min(50, len(chosen))
+    elif cfg.protenix_rerank_scope == "top100":
+        scope = min(100, len(chosen))
+    elif cfg.protenix_rerank_scope == "all":
+        scope = len(chosen)
+    else:
+        scope = 0
+
+    if scope > 0:
+        head = chosen[:scope]
+        tail = chosen[scope:]
+
+        def _rerank_key(rec: EvaluatedCandidateRecord) -> tuple[int, float, str]:
+            meta = meta_by_id.get(rec.candidate_id, {}) if meta_by_id else {}
+            b_sc = _boltz_score(rec)
+            px_bonus = float(meta.get("protenix_bonus", 0.0))
+            geom_pass = rec.protenix_geom_pass
+            if geom_pass is None and "protenix_geom_pass" in meta:
+                geom_pass = meta["protenix_geom_pass"]
+            fail_flag = (
+                1 if (cfg.demote_cross_engine_geom_fail and geom_pass is False) else 0
+            )
+            return (fail_flag, -(b_sc + px_bonus), rec.candidate_id)
+
+        reranked_head: list[EvaluatedCandidateRecord] = []
+        for rec in sorted(head, key=_rerank_key):
+            meta = meta_by_id.get(rec.candidate_id, {}) if meta_by_id else {}
+            b_sc = _boltz_score(rec)
+            px_bonus = float(meta.get("protenix_bonus", 0.0))
+            reranked_head.append(
+                _replace_record(rec, final_score=round(b_sc + px_bonus, 6))
+            )
+        chosen = reranked_head + tail
+
+    return [_replace_record(rec, Rank=rank) for rank, rec in enumerate(chosen, start=1)]
+
+
+def select_multi_engine_portfolio(
+    records: Sequence[EvaluatedCandidateRecord],
+    manifest: DesignManifest,
+    *,
+    meta_by_id: Mapping[str, Mapping[str, Any]] | None = None,
+    config: MultiEngineScoringConfig | None = None,
+    max_per_target: int | None = None,
+    guaranteed_per_target: int | None = None,
+    max_per_scaffold: int = 8,
+    max_per_v_pair: int = 12,
+) -> list[EvaluatedCandidateRecord]:
+    """Select diversified, basin-balanced multi-engine portfolio with scoped Protenix re-ranking.
+
+    Guarantees exact independent basin balancing in BOTH Ranks `1..guaranteed_per_target` and
+    Ranks `1..max_per_target` (for 1, 2, or N basins), respects `max_per_scaffold` /
+    `max_per_v_pair` diversity caps with dry-basin fallback, and applies Protenix-MSA re-ranking
+    strictly within the first `scope` selected designs per target so ranks beyond `scope` suffer
+    zero missing-data bias and basin/diversity invariants remain 100% preserved.
+    """
+    cfg = config or MultiEngineScoringConfig()
+    scope_keys = ("top50", "top100", "all", "none")
+    if cfg.protenix_rerank_scope not in scope_keys:
+        raise ValueError(
+            f"Unsupported protenix_rerank_scope {cfg.protenix_rerank_scope!r}; "
+            f"expected one of {scope_keys}."
+        )
+
+    target_cap = (
+        max_per_target
+        if max_per_target is not None
+        else manifest.budget_guardrails.target_submission_count_per_epitope
+    )
+    guar_cap = (
+        guaranteed_per_target
+        if guaranteed_per_target is not None
+        else manifest.budget_guardrails.guaranteed_tested_per_epitope
+    )
+    guar_cap = min(guar_cap, target_cap)
+    gates = manifest.geometry_gates
+
+    by_target: dict[str, list[EvaluatedCandidateRecord]] = {}
+    for rec in records:
+        by_target.setdefault(rec.target_id, []).append(rec)
+
+    all_selected: list[EvaluatedCandidateRecord] = []
+    for tid in sorted(by_target):
+        all_selected.extend(
+            _select_multi_engine_portfolio_for_target(
+                by_target[tid],
+                manifest.targets[tid],
+                gates,
+                cfg,
+                meta_by_id=meta_by_id,
                 target_cap=target_cap,
                 guar_cap=guar_cap,
                 max_per_scaffold=max_per_scaffold,

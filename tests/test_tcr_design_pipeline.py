@@ -558,9 +558,9 @@ def test_resolve_conformer_path_and_generation_multiplier(tmp_path: Path) -> Non
         == tmp_path / "cache" / "targets" / "YLS" / "YLS_WT_S0.cif"
     )
 
-    # Default manifest loads generation_multiplier == 1.0; custom manifest preserves override.
+    # Default manifest sets YLS=2.0 and AID=1.0; custom manifest preserves override.
     default_manifest = load_design_manifest()
-    assert default_manifest.targets["YLS"].generation_multiplier == 1.0
+    assert default_manifest.targets["YLS"].generation_multiplier == 2.0
     assert default_manifest.targets["AID"].generation_multiplier == 1.0
 
     src = Path(__file__).resolve().parents[1] / "configs" / "tcr_design_manifest.json"
@@ -3880,3 +3880,696 @@ def test_run_cofold_screen_protenix_chunked_dry_run_and_exec(
         assert (out_dir / "checkpoints" / "protenix" / f"{jid}.done.json").is_file()
 
 
+def _make_step4_eval_record(
+    candidate_id: str,
+    target_id: str,
+    basin: str,
+    scaffold_id: str,
+    *,
+    v_alpha: str = "TRAV1-2",
+    v_beta: str = "TRBV6-5",
+    j_alpha: str = "TRAJ20",
+    j_beta: str = "TRBJ2-7",
+    cdr3_alpha: str = "CAVRDGQLTF",
+    cdr3_beta: str = "CASSRGQLTF",
+    target_iptm: float = 0.94,
+    target_ipae: float = 2.2,
+    wt_iptm: float = 0.85,
+    wt_ipae: float = 3.5,
+    crossing_angle_deg: float = 60.0,
+    incident_angle_deg: float = 14.0,
+    canonical_polarity: bool = True,
+    pep_contact_fraction: float = 0.38,
+    tcr_com_x_A: float = 4.0,
+    tcr_com_z_A: float = 32.0,
+    pep_contacts: int = 110,
+    pep_contacts_p4_p8: int = 85,
+    pep_hbonds: int = 5,
+    hydrophobic_mhc: int = 8,
+    contacts_hla_r65: int = 12,
+    mhc_alpha1_fraction: float = 0.50,
+    cdr3b_hydrophobic_frac: float = 0.22,
+    protenix_iptm: float | None = None,
+    protenix_delta_ipae: float | None = None,
+) -> EvaluatedCandidateRecord:
+    epitope = "YLSGLNYLV" if target_id == "YLS" else "AIDAALTFV"
+    return EvaluatedCandidateRecord(
+        candidate_id=candidate_id,
+        target_id=target_id,
+        Epitope=epitope,
+        V_alpha=v_alpha,
+        V_beta=v_beta,
+        CDR3_alpha=cdr3_alpha,
+        CDR3_beta=cdr3_beta,
+        J_alpha=j_alpha,
+        J_beta=j_beta,
+        design_conformer_id=basin,
+        scaffold_id=scaffold_id,
+        target_iptm=target_iptm,
+        target_cdr3_pep_ipae=target_ipae,
+        wt_iptm=wt_iptm,
+        wt_cdr3_pep_ipae=wt_ipae,
+        delta_ipae_wt_minus_target=round(wt_ipae - target_ipae, 4),
+        delta_iptm_target_minus_wt=round(target_iptm - wt_iptm, 4),
+        crossing_angle_deg=crossing_angle_deg,
+        incident_angle_deg=incident_angle_deg,
+        canonical_polarity=canonical_polarity,
+        pep_contact_fraction=pep_contact_fraction,
+        pep_contacts=pep_contacts,
+        pep_contacts_p4_p8=pep_contacts_p4_p8,
+        hydrophobic_mhc=hydrophobic_mhc,
+        contacts_hla_r65=contacts_hla_r65,
+        mhc_alpha1_fraction=mhc_alpha1_fraction,
+        tcr_com_x_A=tcr_com_x_A,
+        tcr_com_z_A=tcr_com_z_A,
+        pep_hbonds=pep_hbonds,
+        cdr3b_hydrophobic_frac=cdr3b_hydrophobic_frac,
+        protenix_iptm=protenix_iptm,
+        protenix_delta_ipae=protenix_delta_ipae,
+    )
+
+
+def test_summarize_template_matrix_and_multi_engine_tier_ordering() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        MultiEngineScoringConfig,
+        merge_multi_engine_records,
+        select_multi_engine_portfolio,
+        summarize_template_matrix,
+    )
+
+    manifest = load_design_manifest()
+    tmpl_rows = [
+        # Non-template row must be ignored.
+        AllConformerScoreRecord(
+            candidate_id="c_dual",
+            target_id="YLS",
+            eval_conformer_id="YLS_MD0",
+            is_wt=False,
+            eval_stage="cofold_induced_fit",
+            cofold_iptm=0.99,
+            cofold_cdr3_pep_ipae=0.5,
+        ),
+        AllConformerScoreRecord(
+            candidate_id="c_dual",
+            target_id="YLS",
+            eval_conformer_id="YLS_S0",
+            is_wt=False,
+            eval_stage="cofold_template",
+            cofold_iptm=0.955,
+            cofold_cdr3_pep_ipae=1.9,
+        ),
+        AllConformerScoreRecord(
+            candidate_id="c_dual",
+            target_id="YLS",
+            eval_conformer_id="YLS_MD0",
+            is_wt=False,
+            eval_stage="cofold_template",
+            cofold_iptm=0.94,
+            cofold_cdr3_pep_ipae=2.4,
+        ),
+        AllConformerScoreRecord(
+            candidate_id="c_dual",
+            target_id="YLS",
+            eval_conformer_id="YLS_WT_S0",
+            is_wt=True,
+            eval_stage="cofold_template",
+            cofold_iptm=0.92,
+            cofold_cdr3_pep_ipae=3.1,
+        ),
+        AllConformerScoreRecord(
+            candidate_id="c_dual",
+            target_id="YLS",
+            eval_conformer_id="YLS_WT_MD1",
+            is_wt=True,
+            eval_stage="cofold_template",
+            cofold_iptm=0.935,
+            cofold_cdr3_pep_ipae=2.8,
+        ),
+    ]
+    tmpl_summary = summarize_template_matrix(tmpl_rows)
+    assert list(tmpl_summary) == ["c_dual"]
+    assert tmpl_summary["c_dual"]["tmpl_min_mut_ipae"] == pytest.approx(1.9)
+    assert tmpl_summary["c_dual"]["tmpl_min_wt_ipae"] == pytest.approx(2.8)
+    assert tmpl_summary["c_dual"]["template_delta_ipae"] == pytest.approx(0.9)
+    assert tmpl_summary["c_dual"]["template_delta_iptm"] == pytest.approx(0.02)
+
+    # Create one candidate in each portfolio tier (0..4) with distinct CDR3s.
+    xray = [
+        _make_step4_eval_record("c_dual", "YLS", "YLS_MD0", "S0", cdr3_alpha="CAVRAGQLTF"),
+        _make_step4_eval_record("c_t1_dec", "YLS", "YLS_MD0", "S1", cdr3_alpha="CAVRBGQLTF"),
+        _make_step4_eval_record("c_t1_nodec", "YLS", "YLS_MD0", "S2", cdr3_alpha="CAVRCGQLTF"),
+        _make_step4_eval_record(
+            "c_both_t1",
+            "YLS",
+            "YLS_MD0",
+            "S3",
+            cdr3_alpha="CAVRDGQLTF",
+            wt_iptm=0.96,
+            wt_ipae=1.8,
+        ),
+        _make_step4_eval_record(
+            "c_geom_fail",
+            "YLS",
+            "YLS_MD0",
+            "S4",
+            cdr3_alpha="CAVREGQLTF",
+            tcr_com_x_A=-4.5,
+        ),
+        _make_step4_eval_record("c_xray_only", "YLS", "YLS_MD0", "S5", cdr3_alpha="CAVRFGQLTF"),
+    ]
+    md = [
+        _make_step4_eval_record("c_dual", "YLS", "YLS_MD0", "S0", cdr3_alpha="CAVRAGQLTF"),
+        _make_step4_eval_record(
+            "c_t1_dec",
+            "YLS",
+            "YLS_MD0",
+            "S1",
+            cdr3_alpha="CAVRBGQLTF",
+            wt_iptm=0.95,
+            wt_ipae=1.9,
+        ),
+        _make_step4_eval_record(
+            "c_t1_nodec",
+            "YLS",
+            "YLS_MD0",
+            "S2",
+            cdr3_alpha="CAVRCGQLTF",
+            wt_iptm=0.95,
+            wt_ipae=1.9,
+        ),
+        _make_step4_eval_record(
+            "c_both_t1",
+            "YLS",
+            "YLS_MD0",
+            "S3",
+            cdr3_alpha="CAVRDGQLTF",
+            wt_iptm=0.96,
+            wt_ipae=1.8,
+        ),
+        _make_step4_eval_record(
+            "c_geom_fail",
+            "YLS",
+            "YLS_MD0",
+            "S4",
+            cdr3_alpha="CAVREGQLTF",
+            wt_iptm=0.95,
+            wt_ipae=1.9,
+        ),
+    ]
+    decoy_metrics = {
+        "c_t1_dec": {
+            "decoy_min_ipae": 3.4,
+            "delta_decoy_ipae": 1.2,
+            "decoy_max_pair_iptm": 0.88,
+            "delta_decoy_pair_iptm": 0.06,
+            "decoy_3rew_iptm": 0.89,
+            "decoy_7zuc_iptm": 0.91,
+        }
+    }
+    merged, meta = merge_multi_engine_records(
+        xray,
+        md,
+        decoy_metrics_by_id=decoy_metrics,
+        template_rows=tmpl_rows,
+        gates=manifest.geometry_gates,
+        config=MultiEngineScoringConfig(protenix_rerank_scope="none"),
+    )
+    assert meta["c_dual"]["portfolio_tier"] == 0
+    assert meta["c_t1_dec"]["portfolio_tier"] == 1
+    assert meta["c_t1_nodec"]["portfolio_tier"] == 2
+    assert meta["c_both_t1"]["portfolio_tier"] == 3
+    assert meta["c_geom_fail"]["portfolio_tier"] == 4
+    assert meta["c_xray_only"]["portfolio_tier"] == 4
+
+    by_id = {r.candidate_id: r for r in merged}
+    assert by_id["c_dual"].template_delta_ipae == pytest.approx(0.9)
+    assert by_id["c_t1_dec"].decoy_min_cdr3_pep_ipae == pytest.approx(3.4)
+    assert by_id["c_t1_dec"].delta_decoy_ipae == pytest.approx(1.2)
+    assert by_id["c_t1_dec"].decoy_max_pep_tcr_iptm == pytest.approx(0.88)
+    assert by_id["c_t1_dec"].delta_decoy_pair_iptm == pytest.approx(0.06)
+    assert by_id["c_t1_dec"].decoy_max_iptm == pytest.approx(0.91)
+
+    ranked = select_multi_engine_portfolio(
+        merged,
+        manifest,
+        meta_by_id=meta,
+        config=MultiEngineScoringConfig(protenix_rerank_scope="none"),
+        max_per_target=6,
+        guaranteed_per_target=6,
+    )
+    order = [r.candidate_id for r in ranked]
+    assert order[:4] == ["c_dual", "c_t1_dec", "c_t1_nodec", "c_both_t1"]
+    assert set(order[4:]) == {"c_geom_fail", "c_xray_only"}
+
+    # Single-engine (md_records empty) normalizes cleanly and promotes X-ray Tier-0 to Tier 0.
+    single_merged, single_meta = merge_multi_engine_records(
+        [xray[0]], (), gates=manifest.geometry_gates
+    )
+    assert single_meta["c_dual"]["portfolio_tier"] == 0
+    assert single_merged[0].final_score > 0.0
+
+
+def test_cross_engine_geom_fail_demotion_and_within_scope_protenix_rerank() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        MultiEngineScoringConfig,
+        merge_multi_engine_records,
+        select_multi_engine_portfolio,
+    )
+
+    manifest = load_design_manifest()
+    ref = load_reference()
+    alpha_aas = "ADEFGHKLMPQRTVWY"
+    trav_pool = sorted(ref.trav)[:15]
+    trbv_pool = sorted(ref.trbv)[:15]
+    v_pairs = [(trav_pool[i], trbv_pool[i]) for i in range(15)] + [
+        (trav_pool[i], trbv_pool[(i + 1) % 15]) for i in range(15)
+    ]
+
+    def _cdr3(idx: int, prefix: str) -> str:
+        c1 = alpha_aas[idx % len(alpha_aas)]
+        c2 = alpha_aas[(idx // len(alpha_aas)) % len(alpha_aas)]
+        c3 = alpha_aas[(idx // (len(alpha_aas) ** 2)) % len(alpha_aas)]
+        return f"C{prefix}{c1}{c2}{c3}GQLF"
+
+    # Build 220 YLS (140 MD0, 80 S1) and 220 AID (120 M0, 100 M4) Dual-T0 records.
+    xray: list[EvaluatedCandidateRecord] = []
+    md: list[EvaluatedCandidateRecord] = []
+    px: list[EvaluatedCandidateRecord] = []
+
+    for i in range(220):
+        basin = "YLS_MD0" if i < 140 else "YLS_S1"
+        va, vb = v_pairs[i % len(v_pairs)]
+        cid = f"yls_s4_{i:03d}"
+        # Make index 0 a 6Q3S_0038-style monster Boltz-2 outlier that fails Protenix CoM_X.
+        d_ipae = 7.5 if i == 0 else max(0.2, 2.0 - 0.005 * i)
+        xr = _make_step4_eval_record(
+            cid,
+            "YLS",
+            basin,
+            f"{basin}_S{i % 30:02d}",
+            v_alpha=va,
+            v_beta=vb,
+            cdr3_alpha=_cdr3(i, "AVR"),
+            cdr3_beta=_cdr3(i + 1, "ASS"),
+            target_ipae=2.0,
+            wt_ipae=2.0 + d_ipae,
+            target_iptm=0.95 - 0.0001 * i,
+            wt_iptm=0.80,
+        )
+        mr = _make_step4_eval_record(
+            cid,
+            "YLS",
+            basin,
+            f"{basin}_S{i % 30:02d}",
+            v_alpha=va,
+            v_beta=vb,
+            cdr3_alpha=_cdr3(i, "AVR"),
+            cdr3_beta=_cdr3(i + 1, "ASS"),
+            target_ipae=3.0,
+            wt_ipae=3.5,
+            target_iptm=0.86 - 0.0001 * i,
+            wt_iptm=0.80,
+        )
+        xray.append(xr)
+        md.append(mr)
+        if i == 0:
+            px.append(
+                _make_step4_eval_record(
+                    cid,
+                    "YLS",
+                    basin,
+                    f"{basin}_S{i % 30:02d}",
+                    v_alpha=va,
+                    v_beta=vb,
+                    cdr3_alpha=_cdr3(i, "AVR"),
+                    cdr3_beta=_cdr3(i + 1, "ASS"),
+                    target_iptm=0.73,
+                    wt_iptm=0.78,
+                    target_ipae=12.9,
+                    wt_ipae=9.0,
+                    tcr_com_x_A=-3.19,
+                    protenix_iptm=0.73,
+                    protenix_delta_ipae=-3.9,
+                )
+            )
+        elif i < 50:
+            px.append(
+                _make_step4_eval_record(
+                    cid,
+                    "YLS",
+                    basin,
+                    f"{basin}_S{i % 30:02d}",
+                    v_alpha=va,
+                    v_beta=vb,
+                    cdr3_alpha=_cdr3(i, "AVR"),
+                    cdr3_beta=_cdr3(i + 1, "ASS"),
+                    target_iptm=0.80,
+                    wt_iptm=0.82,
+                    target_ipae=6.5,
+                    wt_ipae=6.0,
+                    tcr_com_x_A=3.0,
+                    protenix_iptm=0.80,
+                    protenix_delta_ipae=-0.5,
+                )
+            )
+
+    for i in range(220):
+        basin = "AID_M0" if i < 120 else "AID_M4"
+        va, vb = v_pairs[i % len(v_pairs)]
+        cid = f"aid_s4_{i:03d}"
+        xr = _make_step4_eval_record(
+            cid,
+            "AID",
+            basin,
+            f"{basin}_S{i % 30:02d}",
+            v_alpha=va,
+            v_beta=vb,
+            cdr3_alpha=_cdr3(i, "AVS"),
+            cdr3_beta=_cdr3(i + 2, "ASR"),
+            target_iptm=0.95 - 0.0001 * i,
+            wt_iptm=0.80,
+        )
+        mr = _make_step4_eval_record(
+            cid,
+            "AID",
+            basin,
+            f"{basin}_S{i % 30:02d}",
+            v_alpha=va,
+            v_beta=vb,
+            cdr3_alpha=_cdr3(i, "AVS"),
+            cdr3_beta=_cdr3(i + 2, "ASR"),
+            target_iptm=0.86 - 0.0001 * i,
+            wt_iptm=0.80,
+        )
+        xray.append(xr)
+        md.append(mr)
+
+    # 1. With demote_cross_engine_geom_fail=True and scope="top50":
+    cfg_demote = MultiEngineScoringConfig(
+        demote_cross_engine_geom_fail=True, protenix_rerank_scope="top50"
+    )
+    m_demote, meta_demote = merge_multi_engine_records(
+        xray, md, protenix_records=px, gates=manifest.geometry_gates, config=cfg_demote
+    )
+    assert meta_demote["yls_s4_000"]["protenix_geom_pass"] is False
+    ranked_demote = select_multi_engine_portfolio(
+        m_demote, manifest, meta_by_id=meta_demote, config=cfg_demote
+    )
+    yls_d = [r for r in ranked_demote if r.target_id == "YLS"]
+    aid_d = [r for r in ranked_demote if r.target_id == "AID"]
+
+    # Exact basin splits in BOTH R1-100 and R1-200.
+    assert sum(1 for r in yls_d[:100] if r.design_conformer_id == "YLS_MD0") == 65
+    assert sum(1 for r in yls_d[:100] if r.design_conformer_id == "YLS_S1") == 35
+    assert sum(1 for r in yls_d[:200] if r.design_conformer_id == "YLS_MD0") == 130
+    assert sum(1 for r in yls_d[:200] if r.design_conformer_id == "YLS_S1") == 70
+    assert sum(1 for r in aid_d[:100] if r.design_conformer_id == "AID_M0") == 55
+    assert sum(1 for r in aid_d[:100] if r.design_conformer_id == "AID_M4") == 45
+    assert sum(1 for r in aid_d[:200] if r.design_conformer_id == "AID_M0") == 110
+    assert sum(1 for r in aid_d[:200] if r.design_conformer_id == "AID_M4") == 90
+
+    # Cross-engine failure is strictly behind ALL geometry-passing peers in Top-50.
+    fail_rank = next(r.Rank for r in yls_d if r.candidate_id == "yls_s4_000")
+    assert fail_rank == 50
+
+    # 2. Ranks beyond scope (51..200) are bit-for-bit identical to scope="none" (zero bias!).
+    cfg_none = MultiEngineScoringConfig(
+        demote_cross_engine_geom_fail=True, protenix_rerank_scope="none"
+    )
+    ranked_none = select_multi_engine_portfolio(
+        m_demote, manifest, meta_by_id=meta_demote, config=cfg_none
+    )
+    yls_none = [r for r in ranked_none if r.target_id == "YLS"]
+    assert [r.candidate_id for r in yls_d[50:]] == [r.candidate_id for r in yls_none[50:]]
+    assert [r.final_score for r in yls_d[50:]] == [r.final_score for r in yls_none[50:]]
+
+    # 3. With demote_cross_engine_geom_fail=False, failure is NOT hard-demoted behind all
+    #    passing peers: under pure raw score (zeroed Protenix bonus) it remains Rank #1,
+    #    and with default continuous Protenix weights + penalty=0 it stays ahead of Rank 50.
+    assert yls_none[0].candidate_id == "yls_s4_000"
+    cfg_nodemote = MultiEngineScoringConfig(
+        demote_cross_engine_geom_fail=False,
+        protenix_geom_fail_penalty=0.0,
+        protenix_rerank_scope="top50",
+    )
+    m_raw, meta_raw = merge_multi_engine_records(
+        xray, md, protenix_records=px, gates=manifest.geometry_gates, config=cfg_nodemote
+    )
+    ranked_raw = select_multi_engine_portfolio(
+        m_raw, manifest, meta_by_id=meta_raw, config=cfg_nodemote
+    )
+    yls_raw = [r for r in ranked_raw if r.target_id == "YLS"]
+    raw_fail_rank = next(r.Rank for r in yls_raw if r.candidate_id == "yls_s4_000")
+    assert raw_fail_rank is not None and raw_fail_rank < 50
+
+    cfg_raw_only = MultiEngineScoringConfig(
+        demote_cross_engine_geom_fail=False,
+        protenix_geom_fail_penalty=0.0,
+        protenix_iptm_weight=0.0,
+        protenix_delta_ipae_weight=0.0,
+        protenix_delta_iptm_weight=0.0,
+        triple_t0_bonus=0.0,
+        protenix_t0_bonus=0.0,
+        protenix_rerank_scope="top50",
+    )
+    m_raw_only, meta_raw_only = merge_multi_engine_records(
+        xray, md, protenix_records=px, gates=manifest.geometry_gates, config=cfg_raw_only
+    )
+    ranked_raw_only = select_multi_engine_portfolio(
+        m_raw_only, manifest, meta_by_id=meta_raw_only, config=cfg_raw_only
+    )
+    assert [r for r in ranked_raw_only if r.target_id == "YLS"][0].candidate_id == "yls_s4_000"
+
+
+def test_adaptive_generation_multiplier_in_design_and_cofold_prepare(tmp_path: Path) -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import prepare_cofold_jobs
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        ContrastiveDesignConfig,
+        HermesBackend,
+        MockInverseFoldingBackend,
+        VDJNativenessPrior,
+        run_contrastive_design_pipeline,
+    )
+
+    manifest = load_design_manifest()
+    assert manifest.targets["YLS"].generation_multiplier == 2.0
+    assert manifest.targets["AID"].generation_multiplier == 1.0
+
+    scaffolds = [
+        ScaffoldRecord(
+            scaffold_id="YLS_MD0_M",
+            target_id="YLS",
+            positive_conformer_id="YLS_MD0",
+            pdb_id="1AO7",
+            v_alpha="TRAV1-2",
+            j_alpha="TRAJ33",
+            v_beta="TRBV6-5",
+            j_beta="TRBJ2-7",
+            template_cdr3_alpha="CAVRDSNYQLIW",
+            template_cdr3_beta="CASSLGQAYEQYF",
+            cdr3a_len=12,
+            cdr3b_len=13,
+            crossing_angle_deg=66.0,
+            incident_angle_deg=12.0,
+            canonical_polarity=True,
+            germline_pep_clashes=0,
+            germline_pep_contacts=10,
+            germline_score=3.0,
+            docked_target_cif="nonexistent_yls.cif",
+            docked_wt_cifs_json="{}",
+            docked_mhc_only_cif="nonexistent_yls_mhc.cif",
+        ),
+        ScaffoldRecord(
+            scaffold_id="AID_M0_M",
+            target_id="AID",
+            positive_conformer_id="AID_M0",
+            pdb_id="3QEQ",
+            v_alpha="TRAV21",
+            j_alpha="TRAJ20",
+            v_beta="TRBV12-3",
+            j_beta="TRBJ2-7",
+            template_cdr3_alpha="CAVRSSNDYKLSF",
+            template_cdr3_beta="CASSPSGWEQYF",
+            cdr3a_len=13,
+            cdr3b_len=12,
+            crossing_angle_deg=64.0,
+            incident_angle_deg=14.0,
+            canonical_polarity=True,
+            germline_pep_clashes=0,
+            germline_pep_contacts=9,
+            germline_score=2.8,
+            docked_target_cif="nonexistent_aid.cif",
+            docked_wt_cifs_json="{}",
+            docked_mhc_only_cif="nonexistent_aid_mhc.cif",
+        ),
+    ]
+
+    # 1. Manifest generation_multiplier scales YLS 2x vs AID 1x in contrastive design.
+    res = run_contrastive_design_pipeline(
+        manifest,
+        scaffolds,
+        tmp_path / "design_mult",
+        config=ContrastiveDesignConfig(
+            n_samples_per_scaffold=6,
+            temperature=0.6,
+            seed=7,
+            max_candidates_per_target=2,
+            use_target_pool_multipliers=True,
+        ),
+        if_scorer=MockInverseFoldingBackend(seed=7),
+        physics_scorer=HermesBackend(use_hermes=False),
+        repertoire_prior=VDJNativenessPrior(use_olga=False),
+    )
+    yls_cands = [c for c in res.candidates if c.target_id == "YLS"]
+    aid_cands = [c for c in res.candidates if c.target_id == "AID"]
+    assert len(yls_cands) == 4
+    assert len(aid_cands) == 2
+
+    # 2. Explicit target_pool_multipliers overrides manifest values.
+    res_override = run_contrastive_design_pipeline(
+        manifest,
+        scaffolds,
+        tmp_path / "design_override",
+        config=ContrastiveDesignConfig(
+            n_samples_per_scaffold=6,
+            temperature=0.6,
+            seed=7,
+            max_candidates_per_target=2,
+            target_pool_multipliers={"YLS": 1.5, "AID": 1.0},
+        ),
+        if_scorer=MockInverseFoldingBackend(seed=7),
+        physics_scorer=HermesBackend(use_hermes=False),
+        repertoire_prior=VDJNativenessPrior(use_olga=False),
+    )
+    assert sum(1 for c in res_override.candidates if c.target_id == "YLS") == 3
+    assert sum(1 for c in res_override.candidates if c.target_id == "AID") == 2
+
+    # 3. prepare_cofold_jobs honors both use_target_pool_multipliers & max_candidates_by_target.
+    jobs_mult = prepare_cofold_jobs(
+        res.candidates,
+        manifest,
+        tmp_path / "cofold_mult",
+        engines=("boltz2_xray",),
+        include_decoys=False,
+        max_candidates_per_target=1,
+        use_target_pool_multipliers=True,
+    )
+    assert len({j.candidate_id for j in jobs_mult if j.target_id == "YLS"}) == 2
+    assert len({j.candidate_id for j in jobs_mult if j.target_id == "AID"}) == 1
+
+    jobs_by_t = prepare_cofold_jobs(
+        res.candidates,
+        manifest,
+        tmp_path / "cofold_by_t",
+        engines=("boltz2_xray",),
+        include_decoys=False,
+        max_candidates_by_target={"YLS": 3, "AID": 1},
+    )
+    assert len({j.candidate_id for j in jobs_by_t if j.target_id == "YLS"}) == 3
+    assert len({j.candidate_id for j in jobs_by_t if j.target_id == "AID"}) == 1
+
+
+def test_multi_engine_rank_export_regression_on_full_scale_artifacts(tmp_path: Path) -> None:
+    import csv
+    import importlib.util
+    from collections import Counter
+
+    from matchmakers_tcr.validation import validate_submission_csv
+
+    base = (
+        Path(__file__).resolve().parents[1]
+        / "experiments"
+        / "tcr_design"
+        / "20261221-full-scale"
+    )
+    cofold_dir = base / "cofold"
+    if not cofold_dir.is_dir():
+        pytest.skip("Full-scale cofold artifacts not present in this checkout.")
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_cofold_screen.py"
+    spec = importlib.util.spec_from_file_location("run_cofold_screen", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sub_out = tmp_path / "pross-tfold-regression.csv"
+    master_out = tmp_path / "master_metrics.csv"
+    rc = mod.main(
+        [
+            "--mode",
+            "rank-export",
+            "--xray-evaluated-csv",
+            str(cofold_dir / "stage3a_xray" / "evaluated_candidates.csv"),
+            "--md-evaluated-csv",
+            str(cofold_dir / "stage3a_md" / "evaluated_candidates.csv"),
+            "--decoy-metrics-json",
+            str(base / "analysis" / "stage3b_decoy_interface_metrics.json"),
+            "--template-conformer-csv",
+            str(cofold_dir / "stage3b_boltz" / "all_conformer_scores.csv"),
+            "--protenix-evaluated-csv",
+            str(cofold_dir / "stage3b_protenix_msa" / "evaluated_candidates.csv"),
+            "--protenix-scope",
+            "top50",
+            "--submission-out",
+            str(sub_out),
+            "--master-metrics-out",
+            str(master_out),
+        ]
+    )
+    assert rc == 0
+    report = validate_submission_csv(
+        sub_out,
+        expected_team="pross-tfold",
+        require_single_team=True,
+        check_developability=True,
+    )
+    assert report.is_valid
+    assert len(report.errors) == 0
+    assert len(report.warnings) == 0
+    assert report.summary["total_rows"] == 400
+    assert report.summary["designs_per_epitope"] == {"AIDAALTFV": 200, "YLSGLNYLV": 200}
+
+    with master_out.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 400
+
+    yls = [r for r in rows if r["target_id"] == "YLS"]
+    aid = [r for r in rows if r["target_id"] == "AID"]
+    assert len(yls) == 200 and len(aid) == 200
+
+    # Exact basin splits in BOTH R1-100 and R1-200.
+    assert Counter(r["design_conformer_id"] for r in yls[:100]) == {"YLS_MD0": 65, "YLS_S1": 35}
+    assert Counter(r["design_conformer_id"] for r in yls[:200]) == {"YLS_MD0": 130, "YLS_S1": 70}
+    assert Counter(r["design_conformer_id"] for r in aid[:100]) == {"AID_M0": 55, "AID_M4": 45}
+    assert Counter(r["design_conformer_id"] for r in aid[:200]) == {"AID_M0": 110, "AID_M4": 90}
+
+    # Diversity caps preserved.
+    for cohort in (yls, aid):
+        assert max(Counter(r["scaffold_id"] for r in cohort).values()) <= 8
+        assert max(Counter((r["V_alpha"], r["V_beta"]) for r in cohort).values()) <= 12
+
+    # 6Q3S_0038 is strictly demoted out of Top-25 and Top-40 under cross-engine geom fail gate.
+    hits_6q3s = [r for r in yls if r["candidate_id"] == "YLS_YLS_YLS_S1_6Q3S_0038"]
+    assert len(hits_6q3s) == 1
+    assert hits_6q3s[0]["protenix_geom_pass"] == "false"
+    assert int(hits_6q3s[0]["Rank"]) > 40
+
+    # Backward-compatible single-CSV v1 rank-export still succeeds cleanly.
+    import shutil
+
+    compat_out = tmp_path / "compat.csv"
+    compat_eval = tmp_path / "compat_eval.csv"
+    shutil.copy2(cofold_dir / "stage3a_xray" / "evaluated_candidates.csv", compat_eval)
+    rc_compat = mod.main(
+        [
+            "--mode",
+            "rank-export",
+            "--evaluated-csv",
+            str(compat_eval),
+            "--submission-out",
+            str(compat_out),
+        ]
+    )
+    assert rc_compat == 0
+    assert compat_out.is_file()
+    assert compat_eval.is_file()

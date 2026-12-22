@@ -1804,6 +1804,8 @@ class ContrastiveDesignConfig:
     score_all_conformers: bool = False
     max_candidates_per_target: int | None = None
     max_per_scaffold: int | None = 5
+    use_target_pool_multipliers: bool = False
+    target_pool_multipliers: dict[str, float] | None = None
     use_multistate_positive: bool = False
     margin_anchored: bool = True
     w_mpnn: float = 1.0
@@ -2212,7 +2214,16 @@ def run_contrastive_design_pipeline(
     all_candidates: list[DesignedCandidateRecord] = []
     for tid in sorted(candidates_by_target):
         pool = candidates_by_target[tid]
-        if cfg.max_candidates_per_target is None or len(pool) <= cfg.max_candidates_per_target:
+        target_cap: int | None = cfg.max_candidates_per_target
+        if target_cap is not None:
+            mult: float | None = None
+            if cfg.target_pool_multipliers is not None and tid in cfg.target_pool_multipliers:
+                mult = float(cfg.target_pool_multipliers[tid])
+            elif cfg.use_target_pool_multipliers and tid in manifest.targets:
+                mult = float(manifest.targets[tid].generation_multiplier)
+            if mult is not None:
+                target_cap = max(1, round(target_cap * mult))
+        if target_cap is None or len(pool) <= target_cap:
             ranked = sorted(pool, key=lambda c: (-c.composite_gen_score, c.candidate_id))
         else:
             # Stratify round-robin across positive design conformers with a soft per-scaffold
@@ -2229,13 +2240,13 @@ def run_contrastive_design_pipeline(
             chosen_ids: set[str] = set()
             scaf_counts: dict[str, int] = {}
             for enforce_scaf_cap in (True, False):
-                if len(chosen) >= cfg.max_candidates_per_target:
+                if len(chosen) >= target_cap:
                     break
                 cursors = dict.fromkeys(conf_order, 0)
-                while len(chosen) < cfg.max_candidates_per_target:
+                while len(chosen) < target_cap:
                     progressed = False
                     for cid in conf_order:
-                        if len(chosen) >= cfg.max_candidates_per_target:
+                        if len(chosen) >= target_cap:
                             break
                         q = conf_queues[cid]
                         idx = cursors[cid]

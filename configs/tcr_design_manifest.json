@@ -26,6 +26,7 @@
         "YLS_MD0": 0.65,
         "YLS_S1": 0.35
       },
+      "generation_multiplier": 2.0,
       "conformers": [
         {
           "conformer_id": "YLS_MD0",
@@ -103,6 +104,7 @@
         "AID_M0": 0.55,
         "AID_M4": 0.45
       },
+      "generation_multiplier": 1.0,
       "conformers": [
         {
           "conformer_id": "AID_M0",
