@@ -74,6 +74,8 @@ DEFAULT_FINAL_SCORE_WEIGHTS: dict[str, float] = {
     "delta_ipae": 3.5,
     "delta_iptm": 2.0,
     "decoy_penalty": 2.0,
+    "delta_decoy_ipae": 1.2,
+    "delta_decoy_pair_iptm": 6.0,
     "pep_contact_fraction": 1.5,
     # Canonical crossing angle is a binary permissive gate inside [25, 85] deg (Regime B3b).
     "crossing_angle_penalty": 0.0,
@@ -1053,6 +1055,65 @@ def extract_cdr3_pep_ipae(
     }
 
 
+def extract_pep_tcr_pair_iptm(
+    conf_data: Mapping[str, Any],
+    *,
+    include_b2m: bool = True,
+) -> float | None:
+    """Compute symmetrized peptide <-> TCR (alpha/beta) pairwise ipTM from confidence JSON.
+
+    Supports both:
+    - Boltz-2 `pair_chains_iptm` (dict-of-dicts keyed by string or int chain indices)
+    - Protenix `chain_pair_iptm` (2D list `[N][N]`)
+
+    Chain index convention:
+    - 5-chain (`include_b2m=True`): 0=HLA, 1=B2M, 2=peptide, 3=TCR_alpha, 4=TCR_beta
+    - 4-chain (`include_b2m=False`): 0=HLA, 1=peptide, 2=TCR_alpha, 3=TCR_beta
+    """
+    pep_idx = 2 if include_b2m else 1
+    a_idx = pep_idx + 1
+    b_idx = pep_idx + 2
+    pairs = ((pep_idx, a_idx), (a_idx, pep_idx), (pep_idx, b_idx), (b_idx, pep_idx))
+
+    boltz_mat = conf_data.get("pair_chains_iptm")
+    if isinstance(boltz_mat, Mapping):
+        vals: list[float] = []
+        for r, c in pairs:
+            row = boltz_mat.get(str(r)) if str(r) in boltz_mat else boltz_mat.get(r)
+            if not isinstance(row, Mapping):
+                return None
+            raw = row.get(str(c)) if str(c) in row else row.get(c)
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                vals.append(float(raw))
+            except (TypeError, ValueError):
+                return None
+        return round(0.25 * sum(vals), 4)
+
+    prot_mat = conf_data.get("chain_pair_iptm")
+    if isinstance(prot_mat, Sequence) and not isinstance(prot_mat, (str, bytes)):
+        vals = []
+        for r, c in pairs:
+            if not (0 <= r < len(prot_mat)):
+                return None
+            row = prot_mat[r]
+            if not (isinstance(row, Sequence) and not isinstance(row, (str, bytes))):
+                return None
+            if not (0 <= c < len(row)):
+                return None
+            raw = row[c]
+            if raw is None or isinstance(raw, bool):
+                return None
+            try:
+                vals.append(float(raw))
+            except (TypeError, ValueError):
+                return None
+        return round(0.25 * sum(vals), 4)
+
+    return None
+
+
 def compute_docking_geometry_from_coords(
     alpha1_ca: Sequence[Vec3],
     alpha2_ca: Sequence[Vec3],
@@ -1484,6 +1545,7 @@ def assign_induced_fit_conformer(
     cofold_iptm: float | None = None,
     cofold_cdr3_pep_ipae: float | None = None,
     conformer_paths: Mapping[str, str | Path] | None = None,
+    engine: str = "",
 ) -> tuple[str | None, float | None, list[AllConformerScoreRecord]]:
     """Superpose a co-folded pMHC onto target conformers (groove res 1-180) and measure pep RMSD.
 
@@ -1544,6 +1606,7 @@ def assign_induced_fit_conformer(
                 cofold_iptm=cofold_iptm,
                 cofold_cdr3_pep_ipae=cofold_cdr3_pep_ipae,
                 cofold_pep_rmsd_to_conformer=rmsd,
+                engine=engine,
             )
         )
         if not conf.is_wt and (nearest_rmsd is None or rmsd < nearest_rmsd):
@@ -1567,9 +1630,11 @@ def evaluate_cofold_pair(
     """Combine Target, WT, optional decoy, and Protenix co-fold metrics into one record."""
     target_iptm = _opt_float(target_metrics.get("iptm"))
     target_ipae = _opt_float(target_metrics.get("cdr3_pep_ipae"))
+    target_pep_tcr_iptm = _opt_float(target_metrics.get("pep_tcr_pair_iptm"))
 
     wt_iptm = _opt_float(wt_metrics.get("iptm")) if wt_metrics else None
     wt_ipae = _opt_float(wt_metrics.get("cdr3_pep_ipae")) if wt_metrics else None
+    wt_pep_tcr_iptm = _opt_float(wt_metrics.get("pep_tcr_pair_iptm")) if wt_metrics else None
 
     delta_ipae = (
         round(wt_ipae - target_ipae, 4)
@@ -1586,6 +1651,28 @@ def evaluate_cofold_pair(
         v for dm in (decoy_metrics or []) if (v := _opt_float(dm.get("iptm"))) is not None
     ]
     decoy_max_iptm = max(decoy_iptms) if decoy_iptms else None
+
+    decoy_ipaes = [
+        v for dm in (decoy_metrics or []) if (v := _opt_float(dm.get("cdr3_pep_ipae"))) is not None
+    ]
+    decoy_min_cdr3_pep_ipae = min(decoy_ipaes) if decoy_ipaes else None
+    delta_decoy_ipae = (
+        round(decoy_min_cdr3_pep_ipae - target_ipae, 4)
+        if (decoy_min_cdr3_pep_ipae is not None and target_ipae is not None)
+        else None
+    )
+
+    decoy_pair_iptms = [
+        v
+        for dm in (decoy_metrics or [])
+        if (v := _opt_float(dm.get("pep_tcr_pair_iptm"))) is not None
+    ]
+    decoy_max_pep_tcr_iptm = max(decoy_pair_iptms) if decoy_pair_iptms else None
+    delta_decoy_pair_iptm = (
+        round(target_pep_tcr_iptm - decoy_max_pep_tcr_iptm, 4)
+        if (target_pep_tcr_iptm is not None and decoy_max_pep_tcr_iptm is not None)
+        else None
+    )
 
     prot_iptm = (
         _opt_float(protenix_target_metrics.get("iptm")) if protenix_target_metrics else None
@@ -1622,11 +1709,17 @@ def evaluate_cofold_pair(
         scaffold_id=candidate.scaffold_id,
         target_iptm=target_iptm,
         target_cdr3_pep_ipae=target_ipae,
+        target_pep_tcr_iptm=target_pep_tcr_iptm,
         wt_iptm=wt_iptm,
         wt_cdr3_pep_ipae=wt_ipae,
+        wt_pep_tcr_iptm=wt_pep_tcr_iptm,
         delta_ipae_wt_minus_target=delta_ipae,
         delta_iptm_target_minus_wt=delta_iptm,
         decoy_max_iptm=decoy_max_iptm,
+        decoy_min_cdr3_pep_ipae=decoy_min_cdr3_pep_ipae,
+        delta_decoy_ipae=delta_decoy_ipae,
+        decoy_max_pep_tcr_iptm=decoy_max_pep_tcr_iptm,
+        delta_decoy_pair_iptm=delta_decoy_pair_iptm,
         crossing_angle_deg=_opt_float(target_metrics.get("crossing_angle_deg")),
         incident_angle_deg=_opt_float(target_metrics.get("incident_angle_deg")),
         canonical_polarity=bool(target_metrics.get("canonical_polarity", True)),
@@ -1767,7 +1860,12 @@ def compute_final_score(
         score += w["delta_ipae"] * (_clamp(record.delta_ipae_wt_minus_target, -10.0, 10.0) / 5.0)
     if record.delta_iptm_target_minus_wt is not None:
         score += w["delta_iptm"] * _clamp(record.delta_iptm_target_minus_wt, -1.0, 1.0)
-    if record.decoy_max_iptm is not None:
+    if record.delta_decoy_ipae is not None or record.delta_decoy_pair_iptm is not None:
+        if record.delta_decoy_ipae is not None:
+            score += w["delta_decoy_ipae"] * (_clamp(record.delta_decoy_ipae, -4.0, 4.0) / 2.0)
+        if record.delta_decoy_pair_iptm is not None:
+            score += w["delta_decoy_pair_iptm"] * _clamp(record.delta_decoy_pair_iptm, -0.15, 0.15)
+    elif record.decoy_max_iptm is not None:
         score -= w["decoy_penalty"] * max(0.0, record.decoy_max_iptm - 0.5)
     if record.pep_contact_fraction is not None:
         score += w["pep_contact_fraction"] * _clamp(record.pep_contact_fraction, 0.0, 1.0)
@@ -2073,6 +2171,9 @@ def score_completed_jobs(
 
         metrics: dict[str, Any] = {
             "iptm": _opt_float(conf_data.get("iptm")),
+            "pep_tcr_pair_iptm": extract_pep_tcr_pair_iptm(
+                conf_data, include_b2m=job.include_b2m
+            ),
             "ranking_score": _opt_float(
                 conf_data.get("confidence_score", conf_data.get("ranking_score"))
             ),
@@ -2110,6 +2211,7 @@ def score_completed_jobs(
                 include_wt=True,
                 cofold_iptm=metrics.get("iptm"),
                 cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
+                engine=job.engine,
             )
             metrics["induced_fit_nearest_conformer"] = nearest_id
             metrics["induced_fit_pep_rmsd"] = nearest_rmsd
@@ -2125,6 +2227,7 @@ def score_completed_jobs(
                     eval_stage="cofold_template",
                     cofold_iptm=metrics.get("iptm"),
                     cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
+                    engine=job.engine,
                 )
             )
 

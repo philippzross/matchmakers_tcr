@@ -2815,6 +2815,12 @@ def test_run_cofold_screen_score_writes_per_engine_evaluated_json(
         "pep_hbonds",
         "cdr3b_hydrophobic_frac",
         "decoy_max_iptm",
+        "target_pep_tcr_iptm",
+        "wt_pep_tcr_iptm",
+        "decoy_min_cdr3_pep_ipae",
+        "delta_decoy_ipae",
+        "decoy_max_pep_tcr_iptm",
+        "delta_decoy_pair_iptm",
         "delta_ipae",
         "delta_iptm",
         "final_score",
@@ -2993,3 +2999,347 @@ def test_runpod_ctl_wave_helpers_and_fail_fast_cleanup(
     with pytest.raises(RuntimeError, match="Simulated pod 2 capacity failure"):
         ctl.run_deploy_wave(args)
     assert terminated == ["pod-first-001"]
+
+
+def test_extract_pep_tcr_pair_iptm_boltz_protenix_and_edge_cases() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import extract_pep_tcr_pair_iptm
+
+    # Boltz-2 5-chain (string keys): pep=2, alpha=3, beta=4
+    boltz_5 = {
+        "pair_chains_iptm": {
+            "2": {"3": 0.90, "4": 0.80},
+            "3": {"2": 0.86},
+            "4": {"2": 0.84},
+        }
+    }
+    assert extract_pep_tcr_pair_iptm(boltz_5, include_b2m=True) == pytest.approx(0.85)
+
+    # Boltz-2 5-chain (int keys)
+    boltz_5_int = {
+        "pair_chains_iptm": {
+            2: {3: 0.70, 4: 0.90},
+            3: {2: 0.60},
+            4: {2: 0.80},
+        }
+    }
+    assert extract_pep_tcr_pair_iptm(boltz_5_int, include_b2m=True) == pytest.approx(0.75)
+
+    # Boltz-2 4-chain groove-only (include_b2m=False): pep=1, alpha=2, beta=3
+    boltz_4 = {
+        "pair_chains_iptm": {
+            "1": {"2": 0.82, "3": 0.78},
+            "2": {"1": 0.74},
+            "3": {"1": 0.70},
+        }
+    }
+    assert extract_pep_tcr_pair_iptm(boltz_4, include_b2m=False) == pytest.approx(0.76)
+
+    # Protenix 5-chain 2D list
+    prot_5 = {
+        "chain_pair_iptm": [
+            [0.0, 0.9, 0.9, 0.5, 0.5],
+            [0.9, 0.0, 0.9, 0.4, 0.4],
+            [0.9, 0.9, 0.0, 0.80, 0.72],
+            [0.5, 0.4, 0.84, 0.0, 0.9],
+            [0.5, 0.4, 0.76, 0.9, 0.0],
+        ]
+    }
+    assert extract_pep_tcr_pair_iptm(prot_5, include_b2m=True) == pytest.approx(0.78)
+
+    # Protenix 4-chain groove-only 2D list
+    prot_4 = {
+        "chain_pair_iptm": [
+            [0.0, 0.9, 0.5, 0.5],
+            [0.9, 0.0, 0.64, 0.76],
+            [0.5, 0.68, 0.0, 0.9],
+            [0.5, 0.72, 0.9, 0.0],
+        ]
+    }
+    assert extract_pep_tcr_pair_iptm(prot_4, include_b2m=False) == pytest.approx(0.70)
+
+    # Missing keys, out-of-bounds, and invalid entries return None gracefully
+    assert extract_pep_tcr_pair_iptm({}) is None
+    assert extract_pep_tcr_pair_iptm({"pair_chains_iptm": {"2": {"3": 0.8}}}) is None
+    assert (
+        extract_pep_tcr_pair_iptm(
+            {"pair_chains_iptm": {"2": {"3": 0.8, "4": None}, "3": {"2": 0.8}, "4": {"2": 0.8}}}
+        )
+        is None
+    )
+    assert extract_pep_tcr_pair_iptm(prot_4, include_b2m=True) is None
+    assert extract_pep_tcr_pair_iptm({"chain_pair_iptm": "not_a_matrix"}) is None
+
+
+def test_decoy_interface_deltas_rank_clean_over_pan_hla_mimic() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        DEFAULT_FINAL_SCORE_WEIGHTS,
+        compute_final_score,
+        evaluate_cofold_pair,
+    )
+
+    assert DEFAULT_FINAL_SCORE_WEIGHTS["delta_decoy_ipae"] == pytest.approx(1.2)
+    assert DEFAULT_FINAL_SCORE_WEIGHTS["delta_decoy_pair_iptm"] == pytest.approx(6.0)
+
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_decoy",
+        target_id="AID",
+        Epitope="AIDAALTFV",
+        design_conformer_id="AID_M0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV12-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+    base_target = {
+        "iptm": 0.90,
+        "cdr3_pep_ipae": 3.0,
+        "pep_tcr_pair_iptm": 0.89,
+        "crossing_angle_deg": 60.0,
+        "incident_angle_deg": 10.0,
+        "canonical_polarity": True,
+        "pep_contact_fraction": 0.38,
+    }
+    base_wt = {
+        "iptm": 0.78,
+        "cdr3_pep_ipae": 6.0,
+        "pep_tcr_pair_iptm": 0.72,
+    }
+
+    # Both have identical high global decoy_max_iptm == 0.95 (dominated by HLA/B2M framework).
+    ev_clean = evaluate_cofold_pair(
+        cand,
+        base_target,
+        base_wt,
+        decoy_metrics=[
+            {"iptm": 0.95, "cdr3_pep_ipae": 7.2, "pep_tcr_pair_iptm": 0.74},
+            {"iptm": 0.92, "cdr3_pep_ipae": 8.0, "pep_tcr_pair_iptm": 0.70},
+        ],
+        gates=manifest.geometry_gates,
+    )
+    ev_mimic = evaluate_cofold_pair(
+        cand,
+        base_target,
+        base_wt,
+        decoy_metrics=[
+            {"iptm": 0.95, "cdr3_pep_ipae": 2.4, "pep_tcr_pair_iptm": 0.94},
+            {"iptm": 0.94, "cdr3_pep_ipae": 2.8, "pep_tcr_pair_iptm": 0.93},
+        ],
+        gates=manifest.geometry_gates,
+    )
+
+    assert ev_clean.decoy_max_iptm == pytest.approx(0.95)
+    assert ev_mimic.decoy_max_iptm == pytest.approx(0.95)
+    assert ev_clean.target_pep_tcr_iptm == pytest.approx(0.89)
+    assert ev_clean.wt_pep_tcr_iptm == pytest.approx(0.72)
+    assert ev_clean.decoy_min_cdr3_pep_ipae == pytest.approx(7.2)
+    assert ev_clean.delta_decoy_ipae == pytest.approx(4.2)
+    assert ev_clean.decoy_max_pep_tcr_iptm == pytest.approx(0.74)
+    assert ev_clean.delta_decoy_pair_iptm == pytest.approx(0.15)
+    assert ev_mimic.decoy_min_cdr3_pep_ipae == pytest.approx(2.4)
+    assert ev_mimic.delta_decoy_ipae == pytest.approx(-0.6)
+    assert ev_mimic.decoy_max_pep_tcr_iptm == pytest.approx(0.94)
+    assert ev_mimic.delta_decoy_pair_iptm == pytest.approx(-0.05)
+
+    # Decoy-clean candidate strictly outranks pan-HLA mimic.
+    assert ev_clean.final_score > ev_mimic.final_score
+
+    # Without interface decoy metrics, legacy decoy_max_iptm penalty still applies.
+    ev_legacy_low = evaluate_cofold_pair(
+        cand,
+        base_target,
+        base_wt,
+        decoy_metrics=[{"iptm": 0.40}],
+        gates=manifest.geometry_gates,
+    )
+    ev_legacy_high = evaluate_cofold_pair(
+        cand,
+        base_target,
+        base_wt,
+        decoy_metrics=[{"iptm": 0.95}],
+        gates=manifest.geometry_gates,
+    )
+    assert ev_legacy_low.delta_decoy_ipae is None
+    assert ev_legacy_low.delta_decoy_pair_iptm is None
+    assert ev_legacy_low.final_score > ev_legacy_high.final_score
+    assert compute_final_score(ev_clean, gates=manifest.geometry_gates) == pytest.approx(
+        ev_clean.final_score
+    )
+    # Legacy decoy_max_iptm penalty is NOT applied when interface decoy deltas are present.
+    ev_clean_diff_global = evaluate_cofold_pair(
+        cand,
+        base_target,
+        base_wt,
+        decoy_metrics=[
+            {"iptm": 0.40, "cdr3_pep_ipae": 7.2, "pep_tcr_pair_iptm": 0.74},
+        ],
+        gates=manifest.geometry_gates,
+    )
+    assert ev_clean_diff_global.final_score == pytest.approx(ev_clean.final_score)
+
+
+def test_score_completed_jobs_populates_engine_and_pair_iptm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines import cofold_screen
+
+    manifest = load_design_manifest()
+    yls = manifest.targets["YLS"]
+    targets_dir = tmp_path / "targets"
+    yls_dir = targets_dir / "YLS"
+    yls_dir.mkdir(parents=True)
+    for conf in yls.conformers:
+        (yls_dir / Path(conf.modal_path).name).write_text(conf.conformer_id, encoding="utf-8")
+
+    cand = DesignedCandidateRecord(
+        candidate_id="cand_eng",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+
+    results_dir = tmp_path / "results"
+    jobs: list[cofold_screen.CofoldJobSpec] = []
+    for cond, conf_id, is_wt, pep, eng in (
+        ("target", "YLS_MD0", False, "YLSGLNYLV", "boltz2_xray"),
+        ("wt", "YLS_WT_S0", True, "YLSGLNNLV", "boltz2_xray"),
+        ("decoy:3REW", "3REW", False, "ILKEPVHGV", "boltz2_xray"),
+        ("template:YLS_S1", "YLS_S1", False, "YLSGLNYLV", "boltz2_md"),
+    ):
+        jid = f"cand_eng__{cond.replace(':', '_')}__{eng}"
+        jdir = results_dir / eng / jid
+        jdir.mkdir(parents=True)
+        (jdir / f"{jid}_model_0.cif").write_text("MOB", encoding="utf-8")
+        pair_val = {"target": 0.88, "wt": 0.65, "decoy:3REW": 0.60, "template:YLS_S1": 0.84}[cond]
+        iptm_val = {"target": 0.86, "wt": 0.70, "decoy:3REW": 0.91, "template:YLS_S1": 0.83}[cond]
+        (jdir / f"confidence_{jid}_model_0.json").write_text(
+            json.dumps(
+                {
+                    "iptm": iptm_val,
+                    "confidence_score": 0.9,
+                    "pair_chains_iptm": {
+                        "2": {"3": pair_val, "4": pair_val},
+                        "3": {"2": pair_val},
+                        "4": {"2": pair_val},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        jobs.append(
+            cofold_screen.CofoldJobSpec(
+                job_id=jid,
+                candidate_id=cand.candidate_id,
+                target_id="YLS",
+                condition=cond,
+                conformer_id=conf_id,
+                is_wt=is_wt,
+                peptide=pep,
+                engine=eng,
+                method="x-ray diffraction" if eng == "boltz2_xray" else "md",
+                groove_only=False,
+                include_b2m=True,
+                template_cif_path=None,
+                input_path=f"{jid}.yaml",
+                cdr3_alpha_range=(0, 3),
+                cdr3_beta_range=(0, 3),
+                chain_lengths={"A": 275, "B": 99, "C": 9, "D": 110, "E": 110},
+            )
+        )
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.array = lambda data, dtype=float: list(data)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "numpy", fake_np)
+    monkeypatch.setattr(
+        cofold_screen,
+        "compute_cofold_geometry_and_contacts",
+        lambda *a, **kw: cofold_screen.CofoldGeometryMetrics(
+            crossing_angle_deg=55.0,
+            incident_angle_deg=10.0,
+            canonical_polarity=True,
+            pep_contacts=100,
+            mhc_contacts=200,
+            total_contacts=300,
+            pep_contact_fraction=0.3333,
+        ),
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_read_gemmi_structure",
+        lambda p: [
+            {
+                "A": Path(p).read_text(encoding="utf-8"),
+                "C": Path(p).read_text(encoding="utf-8"),
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_chain_ca_by_seqid",
+        lambda tag: {i: (tag, float(i)) for i in range(1, 20)},
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_kabsch_rmsd_after_groove_fit",
+        lambda mg, rg, mp, rp: 0.45,
+    )
+
+    evaluated, all_conf_rows = cofold_screen.score_completed_jobs(
+        jobs, [cand], results_dir, manifest, targets_dir=targets_dir
+    )
+    assert len(evaluated) == 1
+    ev = evaluated[0]
+    assert ev.target_pep_tcr_iptm is not None and math.isclose(ev.target_pep_tcr_iptm, 0.88)
+    assert ev.wt_pep_tcr_iptm is not None and math.isclose(ev.wt_pep_tcr_iptm, 0.65)
+    assert ev.decoy_max_pep_tcr_iptm is not None and math.isclose(ev.decoy_max_pep_tcr_iptm, 0.60)
+    assert ev.delta_decoy_pair_iptm is not None and math.isclose(ev.delta_decoy_pair_iptm, 0.28)
+    assert ev.decoy_max_iptm is not None and math.isclose(ev.decoy_max_iptm, 0.91)
+
+    induced_rows = [r for r in all_conf_rows if r.eval_stage == "cofold_induced_fit"]
+    tmpl_rows = [r for r in all_conf_rows if r.eval_stage == "cofold_template"]
+    assert len(induced_rows) == 7
+    assert all(r.engine == "boltz2_xray" for r in induced_rows)
+    assert len(tmpl_rows) == 1
+    assert tmpl_rows[0].engine == "boltz2_md"
+
+
+def test_extract_pep_tcr_pair_iptm_parity_with_stage3b_decoy_artifact() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import extract_pep_tcr_pair_iptm
+
+    repo_root = Path(__file__).resolve().parents[1]
+    metrics_path = (
+        repo_root
+        / "experiments/tcr_design/20261221-full-scale/analysis/stage3b_decoy_interface_metrics.json"
+    )
+    conf_path = (
+        repo_root
+        / "experiments/tcr_design/20261221-full-scale/cofold/stage3b_boltz/results/boltz2_xray"
+        / "AID_AID_AID_M0_1BD2_0010__decoy_3REW__boltz2_xray"
+        / "confidence_AID_AID_AID_M0_1BD2_0010__decoy_3REW__boltz2_xray_model_0.json"
+    )
+    if not (metrics_path.is_file() and conf_path.is_file()):
+        pytest.skip("Stage 3B decoy parity artifacts not present locally")
+
+    decoy_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    expected = decoy_metrics["AID_AID_AID_M0_1BD2_0010"]["decoy_3rew_pair_iptm"]
+    conf_data = json.loads(conf_path.read_text(encoding="utf-8"))
+    got = extract_pep_tcr_pair_iptm(conf_data, include_b2m=True)
+    assert got == pytest.approx(expected, abs=1e-4)
+    assert got == 0.9215
+
