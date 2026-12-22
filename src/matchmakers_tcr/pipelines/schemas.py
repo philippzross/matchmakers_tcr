@@ -10,7 +10,7 @@ import csv
 import json
 import os
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -25,7 +25,7 @@ CHAIN_TCR_BETA = "E"
 
 ConformerRole = Literal["positive_design", "positive_eval", "negative_eval"]
 
-DOCK_ATLAS_COLUMNS: tuple[str, ...] = (
+CORE_DOCK_ATLAS_COLUMNS: tuple[str, ...] = (
     "scaffold_id",
     "target_id",
     "positive_conformer_id",
@@ -47,6 +47,12 @@ DOCK_ATLAS_COLUMNS: tuple[str, ...] = (
     "docked_target_cif",
     "docked_wt_cifs_json",
     "docked_mhc_only_cif",
+)
+
+DOCK_ATLAS_COLUMNS: tuple[str, ...] = CORE_DOCK_ATLAS_COLUMNS + (
+    "v_alpha_identity",
+    "v_beta_identity",
+    "germline_repacked",
 )
 
 DESIGNED_CANDIDATE_COLUMNS: tuple[str, ...] = (
@@ -74,7 +80,7 @@ DESIGNED_CANDIDATE_COLUMNS: tuple[str, ...] = (
     "composite_gen_score",
 )
 
-ALL_CONFORMER_SCORE_COLUMNS: tuple[str, ...] = (
+CORE_ALL_CONFORMER_COLUMNS: tuple[str, ...] = (
     "candidate_id",
     "target_id",
     "eval_conformer_id",
@@ -88,7 +94,9 @@ ALL_CONFORMER_SCORE_COLUMNS: tuple[str, ...] = (
     "cofold_pep_rmsd_to_conformer",
 )
 
-EVALUATED_CANDIDATE_COLUMNS: tuple[str, ...] = (
+ALL_CONFORMER_SCORE_COLUMNS: tuple[str, ...] = CORE_ALL_CONFORMER_COLUMNS + ("engine",)
+
+CORE_EVALUATED_COLUMNS: tuple[str, ...] = (
     "candidate_id",
     "target_id",
     "Epitope",
@@ -128,6 +136,59 @@ EVALUATED_CANDIDATE_COLUMNS: tuple[str, ...] = (
     "Rank",
 )
 
+EVALUATED_CANDIDATE_COLUMNS: tuple[str, ...] = (
+    "candidate_id",
+    "target_id",
+    "Epitope",
+    "V_alpha",
+    "V_beta",
+    "CDR3_alpha",
+    "CDR3_beta",
+    "J_alpha",
+    "J_beta",
+    "design_conformer_id",
+    "scaffold_id",
+    "target_iptm",
+    "target_cdr3_pep_ipae",
+    "target_pep_tcr_iptm",
+    "wt_iptm",
+    "wt_cdr3_pep_ipae",
+    "wt_pep_tcr_iptm",
+    "delta_ipae_wt_minus_target",
+    "delta_iptm_target_minus_wt",
+    "decoy_max_iptm",
+    "decoy_min_cdr3_pep_ipae",
+    "delta_decoy_ipae",
+    "decoy_max_pep_tcr_iptm",
+    "delta_decoy_pair_iptm",
+    "crossing_angle_deg",
+    "incident_angle_deg",
+    "canonical_polarity",
+    "pep_contact_fraction",
+    "pep_contacts",
+    "pep_contacts_p4_p8",
+    "hydrophobic_mhc",
+    "contacts_hla_r65",
+    "mhc_alpha1_fraction",
+    "tcr_com_x_A",
+    "tcr_com_z_A",
+    "pep_hbonds",
+    "cdr3b_hydrophobic_frac",
+    "induced_fit_nearest_conformer",
+    "induced_fit_pep_rmsd",
+    "template_delta_ipae",
+    "protenix_iptm",
+    "protenix_wt_iptm",
+    "protenix_delta_iptm",
+    "protenix_delta_ipae",
+    "protenix_geom_pass",
+    "protenix_tier0",
+    "triple_engine_t0",
+    "n_diffusion_samples",
+    "final_score",
+    "Rank",
+)
+
 
 def _fmt_val(value: Any) -> str:
     if value is None:
@@ -161,6 +222,17 @@ def _parse_bool(raw: str | bool | None) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "y"}
 
 
+def _parse_opt_bool(raw: str | bool | None) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    if raw is None:
+        return None
+    s = raw.strip().lower()
+    if s == "":
+        return None
+    return s in {"1", "true", "yes", "y"}
+
+
 def _parse_opt_str(raw: str | None) -> str | None:
     if raw is None:
         return None
@@ -176,8 +248,9 @@ class ConformerSpec:
     peptide: str
     role: ConformerRole
     is_wt: bool
-    modal_path: str
     source_tool: str
+    modal_path: str = ""
+    local_path: str = ""
     notes: str = ""
 
 
@@ -193,6 +266,7 @@ class TargetDesignSpec:
     hla_allele: str
     portfolio_weights: dict[str, float]
     conformers: tuple[ConformerSpec, ...]
+    generation_multiplier: float = 1.0
 
     @property
     def positive_design_conformers(self) -> tuple[ConformerSpec, ...]:
@@ -285,6 +359,25 @@ def default_manifest_path() -> Path:
     return Path(__file__).resolve().parents[3] / "configs" / "tcr_design_manifest.json"
 
 
+def resolve_conformer_path(
+    conformer: ConformerSpec,
+    cache_dir: Path | str,
+    target_id: str,
+    manifest_dir: Path | str | None = None,
+) -> Path:
+    """Resolve a conformer structure path, preferring explicit ``local_path`` over cache."""
+    if conformer.local_path:
+        lp = Path(conformer.local_path)
+        if lp.is_absolute():
+            return lp
+        if manifest_dir is not None:
+            candidate = Path(manifest_dir) / lp
+            if candidate.exists():
+                return candidate
+        return Path.cwd() / lp
+    return Path(cache_dir) / "targets" / target_id / Path(conformer.modal_path).name
+
+
 def load_design_manifest(path: Path | str | None = None) -> DesignManifest:
     """Load and parse the shared TCR design pipeline manifest."""
     resolved = Path(path).resolve() if path else default_manifest_path().resolve()
@@ -298,8 +391,9 @@ def load_design_manifest(path: Path | str | None = None) -> DesignManifest:
                 peptide=str(c["peptide"]),
                 role=c["role"],
                 is_wt=bool(c["is_wt"]),
-                modal_path=str(c["modal_path"]),
                 source_tool=str(c["source_tool"]),
+                modal_path=str(c.get("modal_path", "")),
+                local_path=str(c.get("local_path", "")),
                 notes=str(c.get("notes", "")),
             )
             for c in tdata["conformers"]
@@ -313,6 +407,7 @@ def load_design_manifest(path: Path | str | None = None) -> DesignManifest:
             hla_allele=str(tdata["hla_allele"]),
             portfolio_weights={str(k): float(v) for k, v in tdata["portfolio_weights"].items()},
             conformers=conformers,
+            generation_multiplier=float(tdata.get("generation_multiplier", 1.0)),
         )
 
     decoys = tuple(
@@ -395,6 +490,9 @@ class ScaffoldRecord:
     docked_target_cif: str
     docked_wt_cifs_json: str
     docked_mhc_only_cif: str
+    v_alpha_identity: float | None = None
+    v_beta_identity: float | None = None
+    germline_repacked: bool = False
 
     def to_csv_row(self) -> dict[str, str]:
         return {col: _fmt_val(getattr(self, col)) for col in DOCK_ATLAS_COLUMNS}
@@ -423,6 +521,9 @@ class ScaffoldRecord:
             docked_target_cif=row["docked_target_cif"].strip(),
             docked_wt_cifs_json=row["docked_wt_cifs_json"].strip(),
             docked_mhc_only_cif=row["docked_mhc_only_cif"].strip(),
+            v_alpha_identity=_parse_opt_float(row.get("v_alpha_identity")),
+            v_beta_identity=_parse_opt_float(row.get("v_beta_identity")),
+            germline_repacked=_parse_bool(row.get("germline_repacked", "false")),
         )
 
 
@@ -499,6 +600,7 @@ class AllConformerScoreRecord:
     cofold_iptm: float | None = None
     cofold_cdr3_pep_ipae: float | None = None
     cofold_pep_rmsd_to_conformer: float | None = None
+    engine: str = ""
 
     def to_csv_row(self) -> dict[str, str]:
         return {col: _fmt_val(getattr(self, col)) for col in ALL_CONFORMER_SCORE_COLUMNS}
@@ -517,6 +619,7 @@ class AllConformerScoreRecord:
             cofold_iptm=_parse_opt_float(row.get("cofold_iptm")),
             cofold_cdr3_pep_ipae=_parse_opt_float(row.get("cofold_cdr3_pep_ipae")),
             cofold_pep_rmsd_to_conformer=_parse_opt_float(row.get("cofold_pep_rmsd_to_conformer")),
+            engine=(row.get("engine") or "").strip(),
         )
 
 
@@ -537,11 +640,17 @@ class EvaluatedCandidateRecord:
     scaffold_id: str
     target_iptm: float | None = None
     target_cdr3_pep_ipae: float | None = None
+    target_pep_tcr_iptm: float | None = None
     wt_iptm: float | None = None
     wt_cdr3_pep_ipae: float | None = None
+    wt_pep_tcr_iptm: float | None = None
     delta_ipae_wt_minus_target: float | None = None
     delta_iptm_target_minus_wt: float | None = None
     decoy_max_iptm: float | None = None
+    decoy_min_cdr3_pep_ipae: float | None = None
+    delta_decoy_ipae: float | None = None
+    decoy_max_pep_tcr_iptm: float | None = None
+    delta_decoy_pair_iptm: float | None = None
     crossing_angle_deg: float | None = None
     incident_angle_deg: float | None = None
     canonical_polarity: bool = True
@@ -557,8 +666,15 @@ class EvaluatedCandidateRecord:
     cdr3b_hydrophobic_frac: float | None = None
     induced_fit_nearest_conformer: str | None = None
     induced_fit_pep_rmsd: float | None = None
+    template_delta_ipae: float | None = None
     protenix_iptm: float | None = None
+    protenix_wt_iptm: float | None = None
+    protenix_delta_iptm: float | None = None
     protenix_delta_ipae: float | None = None
+    protenix_geom_pass: bool | None = None
+    protenix_tier0: bool | None = None
+    triple_engine_t0: bool | None = None
+    n_diffusion_samples: int | None = None
     final_score: float = 0.0
     Rank: int | None = None
 
@@ -581,11 +697,17 @@ class EvaluatedCandidateRecord:
             scaffold_id=row["scaffold_id"].strip(),
             target_iptm=_parse_opt_float(row.get("target_iptm")),
             target_cdr3_pep_ipae=_parse_opt_float(row.get("target_cdr3_pep_ipae")),
+            target_pep_tcr_iptm=_parse_opt_float(row.get("target_pep_tcr_iptm")),
             wt_iptm=_parse_opt_float(row.get("wt_iptm")),
             wt_cdr3_pep_ipae=_parse_opt_float(row.get("wt_cdr3_pep_ipae")),
+            wt_pep_tcr_iptm=_parse_opt_float(row.get("wt_pep_tcr_iptm")),
             delta_ipae_wt_minus_target=_parse_opt_float(row.get("delta_ipae_wt_minus_target")),
             delta_iptm_target_minus_wt=_parse_opt_float(row.get("delta_iptm_target_minus_wt")),
             decoy_max_iptm=_parse_opt_float(row.get("decoy_max_iptm")),
+            decoy_min_cdr3_pep_ipae=_parse_opt_float(row.get("decoy_min_cdr3_pep_ipae")),
+            delta_decoy_ipae=_parse_opt_float(row.get("delta_decoy_ipae")),
+            decoy_max_pep_tcr_iptm=_parse_opt_float(row.get("decoy_max_pep_tcr_iptm")),
+            delta_decoy_pair_iptm=_parse_opt_float(row.get("delta_decoy_pair_iptm")),
             crossing_angle_deg=_parse_opt_float(row.get("crossing_angle_deg")),
             incident_angle_deg=_parse_opt_float(row.get("incident_angle_deg")),
             canonical_polarity=_parse_bool(row.get("canonical_polarity", "true")),
@@ -603,8 +725,15 @@ class EvaluatedCandidateRecord:
                 row.get("induced_fit_nearest_conformer")
             ),
             induced_fit_pep_rmsd=_parse_opt_float(row.get("induced_fit_pep_rmsd")),
+            template_delta_ipae=_parse_opt_float(row.get("template_delta_ipae")),
             protenix_iptm=_parse_opt_float(row.get("protenix_iptm")),
+            protenix_wt_iptm=_parse_opt_float(row.get("protenix_wt_iptm")),
+            protenix_delta_iptm=_parse_opt_float(row.get("protenix_delta_iptm")),
             protenix_delta_ipae=_parse_opt_float(row.get("protenix_delta_ipae")),
+            protenix_geom_pass=_parse_opt_bool(row.get("protenix_geom_pass")),
+            protenix_tier0=_parse_opt_bool(row.get("protenix_tier0")),
+            triple_engine_t0=_parse_opt_bool(row.get("triple_engine_t0")),
+            n_diffusion_samples=_parse_opt_int(row.get("n_diffusion_samples")),
             final_score=float(row.get("final_score") or 0.0),
             Rank=_parse_opt_int(row.get("Rank")),
         )
@@ -658,7 +787,11 @@ def read_records_csv(
     expected = (
         set(required_columns)
         if required_columns is not None
-        else {f.name for f in fields(record_cls)}
+        else {
+            f.name
+            for f in fields(record_cls)
+            if f.default is MISSING and f.default_factory is MISSING
+        }
     )
     items: list[RecordT] = []
     with p.open("r", encoding="utf-8-sig", newline="") as fh:

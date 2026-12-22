@@ -16,15 +16,20 @@ from matchmakers_tcr.pipelines.schemas import (
     CHAIN_PEPTIDE,
     CHAIN_TCR_ALPHA,
     CHAIN_TCR_BETA,
+    CORE_ALL_CONFORMER_COLUMNS,
+    CORE_DOCK_ATLAS_COLUMNS,
+    CORE_EVALUATED_COLUMNS,
     DESIGNED_CANDIDATE_COLUMNS,
     DOCK_ATLAS_COLUMNS,
     EVALUATED_CANDIDATE_COLUMNS,
     AllConformerScoreRecord,
+    ConformerSpec,
     DesignedCandidateRecord,
     EvaluatedCandidateRecord,
     ScaffoldRecord,
     load_design_manifest,
     read_records_csv,
+    resolve_conformer_path,
     to_submission_candidates,
     write_records_csv,
 )
@@ -294,6 +299,283 @@ def test_read_records_csv_errors_on_empty_or_missing_columns(tmp_path: Path) -> 
     bad.write_text("scaffold_id,target_id\ns1,YLS\n", encoding="utf-8")
     with pytest.raises(ValueError, match="missing required columns"):
         read_records_csv(bad, ScaffoldRecord, DOCK_ATLAS_COLUMNS)
+
+
+def test_schema_v1_csv_backward_compatibility(tmp_path: Path) -> None:
+    import csv
+
+    def _write_core_csv(path: Path, columns: tuple[str, ...], row: dict[str, str]) -> None:
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(columns), lineterminator="\n")
+            writer.writeheader()
+            writer.writerow(row)
+
+    # 1. ScaffoldRecord v1 CSV (omits v_alpha_identity, v_beta_identity, germline_repacked)
+    assert set(CORE_DOCK_ATLAS_COLUMNS) < set(DOCK_ATLAS_COLUMNS)
+    scaf_csv = tmp_path / "scaffolds_v1.csv"
+    _write_core_csv(
+        scaf_csv,
+        CORE_DOCK_ATLAS_COLUMNS,
+        {
+            "scaffold_id": "S1",
+            "target_id": "YLS",
+            "positive_conformer_id": "YLS_MD0",
+            "pdb_id": "1AO7",
+            "v_alpha": "TRAV12-2",
+            "j_alpha": "TRAJ24",
+            "v_beta": "TRBV6-5",
+            "j_beta": "TRBJ2-7",
+            "template_cdr3_alpha": "CAVTTDSWGKLQF",
+            "template_cdr3_beta": "CASRPGLAGGRPEQYF",
+            "cdr3a_len": "13",
+            "cdr3b_len": "16",
+            "crossing_angle_deg": "65.0",
+            "incident_angle_deg": "12.0",
+            "canonical_polarity": "true",
+            "germline_pep_clashes": "0",
+            "germline_pep_contacts": "14",
+            "germline_score": "3.5",
+            "docked_target_cif": "dock/t.cif",
+            "docked_wt_cifs_json": "{}",
+            "docked_mhc_only_cif": "dock/m.cif",
+        },
+    )
+    for req in (None, CORE_DOCK_ATLAS_COLUMNS):
+        loaded_scaf = read_records_csv(scaf_csv, ScaffoldRecord, required_columns=req)
+        assert len(loaded_scaf) == 1
+        assert loaded_scaf[0].v_alpha_identity is None
+        assert loaded_scaf[0].v_beta_identity is None
+        assert loaded_scaf[0].germline_repacked is False
+
+    # 2. AllConformerScoreRecord v1 CSV (omits engine)
+    assert set(CORE_ALL_CONFORMER_COLUMNS) < set(ALL_CONFORMER_SCORE_COLUMNS)
+    ac_csv = tmp_path / "all_conf_v1.csv"
+    _write_core_csv(
+        ac_csv,
+        CORE_ALL_CONFORMER_COLUMNS,
+        {
+            "candidate_id": "c1",
+            "target_id": "YLS",
+            "eval_conformer_id": "YLS_MD0",
+            "is_wt": "false",
+            "eval_stage": "cofold_induced_fit",
+            "score_mpnn_ll": "",
+            "score_hermes": "",
+            "score_clashes": "",
+            "cofold_iptm": "0.81",
+            "cofold_cdr3_pep_ipae": "3.4",
+            "cofold_pep_rmsd_to_conformer": "0.7",
+        },
+    )
+    for req in (None, CORE_ALL_CONFORMER_COLUMNS):
+        loaded_ac = read_records_csv(ac_csv, AllConformerScoreRecord, required_columns=req)
+        assert len(loaded_ac) == 1
+        assert loaded_ac[0].engine == ""
+        assert loaded_ac[0].cofold_iptm == pytest.approx(0.81)
+
+    # 3. EvaluatedCandidateRecord v1 CSV (omits all 13 new optional v2 columns)
+    assert set(CORE_EVALUATED_COLUMNS) < set(EVALUATED_CANDIDATE_COLUMNS)
+    ev_row = {col: "" for col in CORE_EVALUATED_COLUMNS}
+    ev_row.update(
+        {
+            "candidate_id": "c1",
+            "target_id": "YLS",
+            "Epitope": "YLSGLNYLV",
+            "V_alpha": "TRAV12-2",
+            "V_beta": "TRBV6-5",
+            "CDR3_alpha": "CAVRDSNYQLIW",
+            "CDR3_beta": "CASSLGQAYEQYF",
+            "J_alpha": "TRAJ33",
+            "J_beta": "TRBJ2-7",
+            "design_conformer_id": "YLS_MD0",
+            "scaffold_id": "S1",
+            "target_iptm": "0.85",
+            "canonical_polarity": "true",
+            "final_score": "1.5",
+            "Rank": "1",
+        }
+    )
+    ev_csv = tmp_path / "eval_v1.csv"
+    _write_core_csv(ev_csv, CORE_EVALUATED_COLUMNS, ev_row)
+    for req in (None, CORE_EVALUATED_COLUMNS):
+        loaded_ev = read_records_csv(ev_csv, EvaluatedCandidateRecord, required_columns=req)
+        assert len(loaded_ev) == 1
+        ev = loaded_ev[0]
+        assert ev.target_pep_tcr_iptm is None
+        assert ev.wt_pep_tcr_iptm is None
+        assert ev.decoy_min_cdr3_pep_ipae is None
+        assert ev.delta_decoy_ipae is None
+        assert ev.decoy_max_pep_tcr_iptm is None
+        assert ev.delta_decoy_pair_iptm is None
+        assert ev.template_delta_ipae is None
+        assert ev.protenix_wt_iptm is None
+        assert ev.protenix_delta_iptm is None
+        assert ev.protenix_geom_pass is None
+        assert ev.protenix_tier0 is None
+        assert ev.triple_engine_t0 is None
+        assert ev.n_diffusion_samples is None
+
+
+def test_schema_v2_csv_roundtrip_all_new_fields(tmp_path: Path) -> None:
+    scaf = ScaffoldRecord(
+        scaffold_id="S2",
+        target_id="YLS",
+        positive_conformer_id="YLS_MD0",
+        pdb_id="1AO7",
+        v_alpha="TRAV12-2",
+        j_alpha="TRAJ24",
+        v_beta="TRBV6-5",
+        j_beta="TRBJ2-7",
+        template_cdr3_alpha="CAVTTDSWGKLQF",
+        template_cdr3_beta="CASRPGLAGGRPEQYF",
+        cdr3a_len=13,
+        cdr3b_len=16,
+        crossing_angle_deg=64.5,
+        incident_angle_deg=11.2,
+        canonical_polarity=True,
+        germline_pep_clashes=0,
+        germline_pep_contacts=15,
+        germline_score=4.1,
+        docked_target_cif="dock/t.cif",
+        docked_wt_cifs_json="{}",
+        docked_mhc_only_cif="dock/m.cif",
+        v_alpha_identity=0.9825,
+        v_beta_identity=0.9412,
+        germline_repacked=True,
+    )
+    scaf_csv = tmp_path / "scaffolds_v2.csv"
+    write_records_csv([scaf], scaf_csv, DOCK_ATLAS_COLUMNS)
+    assert read_records_csv(scaf_csv, ScaffoldRecord, DOCK_ATLAS_COLUMNS) == [scaf]
+
+    ac = AllConformerScoreRecord(
+        candidate_id="c1",
+        target_id="YLS",
+        eval_conformer_id="YLS_MD0",
+        is_wt=False,
+        eval_stage="cofold_induced_fit",
+        cofold_iptm=0.88,
+        cofold_cdr3_pep_ipae=2.7,
+        cofold_pep_rmsd_to_conformer=0.45,
+        engine="boltz2_xray",
+    )
+    ac_csv = tmp_path / "all_conf_v2.csv"
+    write_records_csv([ac], ac_csv, ALL_CONFORMER_SCORE_COLUMNS)
+    assert read_records_csv(ac_csv, AllConformerScoreRecord, ALL_CONFORMER_SCORE_COLUMNS) == [ac]
+
+    def _ev(cid: str, geom_pass: bool | None) -> EvaluatedCandidateRecord:
+        return EvaluatedCandidateRecord(
+            candidate_id=cid,
+            target_id="YLS",
+            Epitope="YLSGLNYLV",
+            V_alpha="TRAV12-2",
+            V_beta="TRBV6-5",
+            CDR3_alpha="CAVRDSNYQLIW",
+            CDR3_beta="CASSLGQAYEQYF",
+            J_alpha="TRAJ33",
+            J_beta="TRBJ2-7",
+            design_conformer_id="YLS_MD0",
+            scaffold_id="S2",
+            target_iptm=0.88,
+            target_cdr3_pep_ipae=2.5,
+            target_pep_tcr_iptm=0.79,
+            wt_iptm=0.61,
+            wt_cdr3_pep_ipae=7.8,
+            wt_pep_tcr_iptm=0.41,
+            delta_ipae_wt_minus_target=5.3,
+            delta_iptm_target_minus_wt=0.27,
+            decoy_max_iptm=0.33,
+            decoy_min_cdr3_pep_ipae=11.4,
+            delta_decoy_ipae=8.9,
+            decoy_max_pep_tcr_iptm=0.21,
+            delta_decoy_pair_iptm=0.58,
+            template_delta_ipae=4.2,
+            protenix_iptm=0.86,
+            protenix_wt_iptm=0.55,
+            protenix_delta_iptm=0.31,
+            protenix_delta_ipae=4.8,
+            protenix_geom_pass=geom_pass,
+            protenix_tier0=True if geom_pass is True else (False if geom_pass is False else None),
+            triple_engine_t0=True if geom_pass is True else None,
+            n_diffusion_samples=10,
+            final_score=2.4,
+            Rank=1,
+        )
+
+    ev_recs = [_ev("c_none", None), _ev("c_true", True), _ev("c_false", False)]
+    ev_csv = tmp_path / "eval_v2.csv"
+    write_records_csv(ev_recs, ev_csv, EVALUATED_CANDIDATE_COLUMNS)
+    reloaded = read_records_csv(ev_csv, EvaluatedCandidateRecord, EVALUATED_CANDIDATE_COLUMNS)
+    assert reloaded == ev_recs
+    assert [r.protenix_geom_pass for r in reloaded] == [None, True, False]
+
+
+def test_resolve_conformer_path_and_generation_multiplier(tmp_path: Path) -> None:
+    # Absolute local_path takes precedence even when modal_path is set.
+    abs_cif = (tmp_path / "abs_conf.cif").resolve()
+    c_abs = ConformerSpec(
+        conformer_id="C_ABS",
+        peptide="YLSGLNYLV",
+        role="positive_design",
+        is_wt=False,
+        source_tool="local",
+        modal_path="/vol/ignored.cif",
+        local_path=str(abs_cif),
+    )
+    assert resolve_conformer_path(c_abs, tmp_path / "cache", "YLS") == abs_cif
+
+    # Relative local_path resolves against manifest_dir when file exists there.
+    manifest_dir = tmp_path / "manifests"
+    rel_file = manifest_dir / "models" / "rel_conf.cif"
+    rel_file.parent.mkdir(parents=True)
+    rel_file.write_text("data_\n", encoding="utf-8")
+    c_rel = ConformerSpec(
+        conformer_id="C_REL",
+        peptide="YLSGLNYLV",
+        role="positive_design",
+        is_wt=False,
+        source_tool="local",
+        local_path="models/rel_conf.cif",
+    )
+    assert resolve_conformer_path(c_rel, tmp_path / "cache", "YLS", manifest_dir) == rel_file
+
+    # Relative local_path not present under manifest_dir falls back to CWD / local_path.
+    assert (
+        resolve_conformer_path(c_rel, tmp_path / "cache", "YLS", tmp_path / "empty_dir")
+        == Path.cwd() / "models/rel_conf.cif"
+    )
+
+    # Empty local_path falls back to cache_dir / "targets" / target_id / basename(modal_path).
+    c_modal = ConformerSpec(
+        conformer_id="C_MOD",
+        peptide="YLSGLNYLV",
+        role="negative_eval",
+        is_wt=True,
+        source_tool="boltz2",
+        modal_path="/runs/pmhc/YLS_WT_S0.cif",
+    )
+    assert (
+        resolve_conformer_path(c_modal, tmp_path / "cache", "YLS")
+        == tmp_path / "cache" / "targets" / "YLS" / "YLS_WT_S0.cif"
+    )
+
+    # Default manifest loads generation_multiplier == 1.0; custom manifest preserves override.
+    default_manifest = load_design_manifest()
+    assert default_manifest.targets["YLS"].generation_multiplier == 1.0
+    assert default_manifest.targets["AID"].generation_multiplier == 1.0
+
+    src = Path(__file__).resolve().parents[1] / "configs" / "tcr_design_manifest.json"
+    data = json.loads(src.read_text(encoding="utf-8"))
+    data["targets"]["YLS"]["generation_multiplier"] = 2.5
+    data["targets"]["YLS"]["conformers"][0].pop("modal_path")
+    data["targets"]["YLS"]["conformers"][0]["local_path"] = "local/yls_md0.cif"
+    custom = tmp_path / "manifest_v2.json"
+    custom.write_text(json.dumps(data), encoding="utf-8")
+
+    loaded = load_design_manifest(custom)
+    assert loaded.targets["YLS"].generation_multiplier == 2.5
+    assert loaded.targets["AID"].generation_multiplier == 1.0
+    assert loaded.targets["YLS"].conformers[0].modal_path == ""
+    assert loaded.targets["YLS"].conformers[0].local_path == "local/yls_md0.cif"
 
 
 # ---------------------------------------------------------------------------
