@@ -33,16 +33,23 @@ from matchmakers_tcr.pipelines.schemas import (
     CHAIN_TCR_BETA,
     EVALUATED_CANDIDATE_COLUMNS,
     AllConformerScoreRecord,
+    ConformerSpec,
     DesignedCandidateRecord,
     DesignManifest,
     EvaluatedCandidateRecord,
     GeometryGates,
     TargetDesignSpec,
     load_design_manifest,
+    resolve_conformer_path,
     to_submission_candidates,
     write_records_csv,
 )
-from matchmakers_tcr.reference import CompetitionReference, load_reference
+from matchmakers_tcr.reference import (
+    CompetitionReference,
+    TargetEpitope,
+    load_reference,
+    reference_with_targets,
+)
 from matchmakers_tcr.submission import build_submission_rows, write_submission_csv
 from matchmakers_tcr.validation import ValidationReport, validate_submission_csv
 
@@ -751,6 +758,68 @@ def _find_cached_msa(msa_dir: Path | None, rel_candidates: Sequence[str]) -> Pat
     return None
 
 
+def reference_for_manifest(
+    manifest: DesignManifest,
+    ref: CompetitionReference | None = None,
+) -> CompetitionReference:
+    """Build a ``CompetitionReference`` scoped to the targets and sizing caps in ``manifest``."""
+    base_ref = ref or load_reference()
+    targets = tuple(
+        TargetEpitope(
+            epitope_number=ts.epitope_number,
+            peptide=ts.peptide,
+            hla_allele=ts.hla_allele,
+        )
+        for ts in sorted(manifest.targets.values(), key=lambda t: t.epitope_number)
+    )
+    return reference_with_targets(
+        base_ref,
+        targets,
+        max_designs_per_target=manifest.budget_guardrails.target_submission_count_per_epitope,
+        guaranteed_tested_per_target=manifest.budget_guardrails.guaranteed_tested_per_epitope,
+    )
+
+
+def _resolve_cofold_conformer_path(
+    conformer: ConformerSpec,
+    target_id: str,
+    targets_dir: str | Path,
+    *,
+    cache_dir: str | Path | None = None,
+    manifest_dir: str | Path | None = None,
+) -> Path:
+    """Resolve a conformer structure path checking local_path, targets_dir, and cache_dir."""
+    t_dir = Path(targets_dir)
+    if conformer.local_path:
+        return resolve_conformer_path(
+            conformer,
+            cache_dir if cache_dir is not None else t_dir,
+            target_id,
+            manifest_dir=manifest_dir,
+        )
+    conf_name = Path(conformer.modal_path).name if conformer.modal_path else ""
+    if conf_name:
+        flat = t_dir / conf_name
+        if flat.is_file():
+            return flat
+        nested = t_dir / target_id / conf_name
+        if nested.is_file():
+            return nested
+        if cache_dir is not None:
+            cached = resolve_conformer_path(
+                conformer, cache_dir, target_id, manifest_dir=manifest_dir
+            )
+            if cached.is_file():
+                return cached
+        return nested
+    return resolve_conformer_path(
+        conformer,
+        cache_dir if cache_dir is not None else t_dir,
+        target_id,
+        manifest_dir=manifest_dir,
+    )
+
+
 def prepare_cofold_jobs(
     candidates: Sequence[DesignedCandidateRecord],
     manifest: DesignManifest,
@@ -762,6 +831,7 @@ def prepare_cofold_jobs(
     groove_only: bool = False,
     msa_dir: str | Path | None = None,
     targets_dir: str | Path | None = None,
+    manifest_dir: str | Path | None = None,
     template_matrix: bool = False,
     template_top_k: int = 20,
     max_candidates_per_target: int | None = None,
@@ -937,18 +1007,25 @@ def prepare_cofold_jobs(
             reference,
         )
 
-        # Paired conditions: Target + WT (+ optional unrelated decoys 3REW/7ZUC).
+        # Paired conditions: Target + WT (when provided) + optional unrelated decoys.
         conditions: list[tuple[str, str | None, bool, str, str | None]] = [
             ("target", cand.design_conformer_id, False, tspec.peptide, None),
-            ("wt", tspec.wt_id, True, tspec.wt_peptide, None),
         ]
+        if tspec.wt_peptide.strip():
+            conditions.append(("wt", tspec.wt_id, True, tspec.wt_peptide, None))
         if include_decoys:
             for dec in manifest.unrelated_decoys:
                 conditions.append((f"decoy:{dec.decoy_id}", dec.decoy_id, False, dec.peptide, None))
 
         if cand.candidate_id in template_finalists:
             for conf in tspec.conformers:
-                tmpl_path = t_root / Path(conf.modal_path).name
+                tmpl_path = _resolve_cofold_conformer_path(
+                    conf,
+                    tspec.target_id,
+                    t_root,
+                    cache_dir=manifest.local_cache_dir,
+                    manifest_dir=manifest_dir,
+                )
                 conditions.append(
                     (
                         f"template:{conf.conformer_id}",
@@ -1756,6 +1833,8 @@ def assign_induced_fit_conformer(
     cofold_cdr3_pep_ipae: float | None = None,
     conformer_paths: Mapping[str, str | Path] | None = None,
     engine: str = "",
+    cache_dir: str | Path | None = None,
+    manifest_dir: str | Path | None = None,
 ) -> tuple[str | None, float | None, list[AllConformerScoreRecord]]:
     """Superpose a co-folded pMHC onto target conformers (groove res 1-180) and measure pep RMSD.
 
@@ -1780,9 +1859,13 @@ def assign_induced_fit_conformer(
         if conformer_paths and conf.conformer_id in conformer_paths:
             ref_path = Path(conformer_paths[conf.conformer_id])
         else:
-            conf_name = Path(conf.modal_path).name
-            nested_path = t_dir / target_spec.target_id / conf_name
-            ref_path = nested_path if nested_path.is_file() else (t_dir / conf_name)
+            ref_path = _resolve_cofold_conformer_path(
+                conf,
+                target_spec.target_id,
+                t_dir,
+                cache_dir=cache_dir,
+                manifest_dir=manifest_dir,
+            )
         if not ref_path.is_file():
             continue
 
@@ -2965,7 +3048,7 @@ def export_validated_submission(
     check_developability: bool = True,
 ) -> tuple[Path, ValidationReport]:
     """Write evaluated CSV (optional), build submission CSV for `team_slug`, and validate."""
-    reference = ref or load_reference()
+    effective_ref = reference_for_manifest(manifest, ref)
 
     if evaluated_csv_path is not None:
         write_records_csv(ranked_records, evaluated_csv_path, EVALUATED_CANDIDATE_COLUMNS)
@@ -2978,13 +3061,13 @@ def export_validated_submission(
     submission_rows = build_submission_rows(
         to_submission_candidates(ranked_records),
         team_name=manifest.team_slug,
-        ref=reference,
+        ref=effective_ref,
         auto_rank=False,
     )
     out_path = write_submission_csv(submission_rows, submission_csv_path)
     report = validate_submission_csv(
         out_path,
-        ref=reference,
+        ref=effective_ref,
         expected_team=manifest.team_slug,
         require_single_team=True,
         check_developability=check_developability,
@@ -3093,6 +3176,7 @@ def score_completed_jobs(
     manifest: DesignManifest,
     *,
     targets_dir: str | Path | None = None,
+    manifest_dir: str | Path | None = None,
     contact_cutoff: float = 4.5,
     sample_agg: Literal["model_0", "median", "mean"] = "median",
 ) -> tuple[list[EvaluatedCandidateRecord], list[AllConformerScoreRecord]]:
@@ -3178,6 +3262,8 @@ def score_completed_jobs(
                     cofold_iptm=metrics.get("iptm"),
                     cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
                     engine=job.engine,
+                    cache_dir=manifest.local_cache_dir,
+                    manifest_dir=manifest_dir,
                 )
                 metrics["induced_fit_nearest_conformer"] = nearest_id
                 metrics["induced_fit_pep_rmsd"] = nearest_rmsd
@@ -3248,6 +3334,8 @@ def score_completed_jobs(
                         cofold_iptm=metrics.get("iptm"),
                         cofold_cdr3_pep_ipae=metrics.get("cdr3_pep_ipae"),
                         engine=job.engine,
+                        cache_dir=manifest.local_cache_dir,
+                        manifest_dir=manifest_dir,
                     )
                     metrics["induced_fit_nearest_conformer"] = nearest_id
                     metrics["induced_fit_pep_rmsd"] = nearest_rmsd

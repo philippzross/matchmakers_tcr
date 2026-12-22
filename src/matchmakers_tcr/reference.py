@@ -5,7 +5,8 @@ from __future__ import annotations
 import csv
 import json
 import os
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -145,3 +146,27 @@ def load_reference(reference_dir: Path | str | None = None) -> CompetitionRefere
     """Load the TCRAFT gene sets, constant regions, and competition target metadata."""
     resolved = Path(reference_dir).resolve() if reference_dir else default_reference_dir().resolve()
     return _load_reference_cached(resolved)
+
+
+def reference_with_targets(
+    ref: CompetitionReference,
+    targets: Sequence[TargetEpitope],
+    *,
+    max_designs_per_target: int | None = None,
+    guaranteed_tested_per_target: int | None = None,
+) -> CompetitionReference:
+    """Return a copy of ``ref`` scoped to custom ``targets`` and optional sizing caps."""
+    return replace(
+        ref,
+        targets=tuple(targets),
+        max_designs_per_target=(
+            ref.max_designs_per_target
+            if max_designs_per_target is None
+            else int(max_designs_per_target)
+        ),
+        guaranteed_tested_per_target=(
+            ref.guaranteed_tested_per_target
+            if guaranteed_tested_per_target is None
+            else int(guaranteed_tested_per_target)
+        ),
+    )

@@ -812,8 +812,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--submission-out",
-        default="submissions/pross-tfold.csv",
-        help="Output path for the validated competition submission CSV.",
+        default=None,
+        help=(
+            "Output path for the validated submission CSV "
+            "(default: submissions/<manifest.team_slug>.csv)."
+        ),
     )
     parser.add_argument(
         "--use-target-pool-multipliers",
@@ -924,6 +927,12 @@ def _serialize_per_engine_record(rec: EvaluatedCandidateRecord) -> dict[str, Any
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     manifest = load_design_manifest(args.manifest)
+    manifest_dir = Path(args.manifest).resolve().parent
+    submission_out = (
+        Path(args.submission_out)
+        if args.submission_out
+        else Path(f"submissions/{manifest.team_slug}.csv")
+    )
     out_dir = Path(args.out_dir)
     eval_csv = (
         Path(args.evaluated_csv) if args.evaluated_csv else out_dir / "evaluated_candidates.csv"
@@ -963,6 +972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             groove_only=args.groove_only,
             msa_dir=args.msa_dir,
             targets_dir=args.targets_dir,
+            manifest_dir=manifest_dir,
             template_matrix=args.template_matrix,
             template_top_k=args.template_top_k,
             max_candidates_per_target=args.max_candidates_per_target,
@@ -1009,6 +1019,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 groove_only=args.groove_only,
                 msa_dir=args.msa_dir,
                 targets_dir=args.targets_dir,
+                manifest_dir=manifest_dir,
                 template_matrix=args.template_matrix,
                 template_top_k=args.template_top_k,
                 max_candidates_per_target=args.max_candidates_per_target,
@@ -1160,6 +1171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir / "results",
             manifest,
             targets_dir=args.targets_dir,
+            manifest_dir=manifest_dir,
             sample_agg=args.sample_agg,
         )
         write_records_csv(evaluated, eval_csv, EVALUATED_CANDIDATE_COLUMNS)
@@ -1181,6 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     out_dir / "results",
                     manifest,
                     targets_dir=args.targets_dir,
+                    manifest_dir=manifest_dir,
                     sample_agg=args.sample_agg,
                 )
                 per_engine_eval[eng] = [_serialize_per_engine_record(r) for r in eng_eval]
@@ -1314,7 +1327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         sub_path, report = export_validated_submission(
             ranked,
             manifest,
-            args.submission_out,
+            submission_out,
             evaluated_csv_path=Path(args.evaluated_csv) if args.evaluated_csv else None,
         )
         print(report.format_text())
@@ -1334,7 +1347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub_path, report = export_validated_submission(
         ranked,
         manifest,
-        args.submission_out,
+        submission_out,
         evaluated_csv_path=eval_csv,
     )
     print(report.format_text())

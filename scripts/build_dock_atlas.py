@@ -18,6 +18,7 @@ from pathlib import Path
 from matchmakers_tcr.pipelines.dock_atlas import (
     build_dock_atlas,
     format_scaffold_summary_table,
+    local_conformer_path,
     stage_target_conformers_from_modal,
 )
 from matchmakers_tcr.pipelines.schemas import default_manifest_path, load_design_manifest
@@ -37,8 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--targets",
         nargs="+",
-        default=["YLS", "AID"],
-        help="Target epitope IDs to process (default: YLS AID).",
+        default=None,
+        help="Target epitope IDs to process (default: all targets in --manifest).",
     )
     parser.add_argument(
         "--out-dir",
@@ -151,23 +152,39 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     manifest = load_design_manifest(args.manifest)
-    unknown = [t for t in args.targets if t not in manifest.targets]
+    manifest_dir = Path(args.manifest).resolve().parent
+    targets = list(args.targets) if args.targets else list(manifest.targets.keys())
+    unknown = [t for t in targets if t not in manifest.targets]
     if unknown:
         parser.error(f"Unknown target IDs {unknown}; available: {sorted(manifest.targets)}")
 
-    if not args.skip_stage:
+    all_conformers_local = True
+    for tid in targets:
+        for conf in manifest.targets[tid].conformers:
+            dest = local_conformer_path(args.out_dir, tid, conf, manifest_dir=manifest_dir)
+            if conf.local_path and not dest.is_file():
+                raise FileNotFoundError(
+                    f"Conformer {conf.conformer_id} specifies local_path="
+                    f"{conf.local_path!r}, but file does not exist at {dest}."
+                )
+            if not dest.is_file():
+                all_conformers_local = False
+
+    if not args.skip_stage and not all_conformers_local:
         stage_target_conformers_from_modal(
             manifest,
-            targets=args.targets,
+            targets=targets,
             cache_dir=args.out_dir,
+            manifest_dir=manifest_dir,
             include_eval_conformers=True,
             dry_run=args.dry_run,
         )
 
     records = build_dock_atlas(
         manifest,
-        targets=args.targets,
+        targets=targets,
         out_dir=args.out_dir,
+        manifest_dir=manifest_dir,
         top_k_per_conformer=args.top_k_per_conformer,
         max_per_v_alpha=args.max_per_v_alpha,
         offline_pdb_dir=args.offline_pdb_dir,
@@ -185,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         print(
-            f"[dry-run] Targets={args.targets} out_dir={args.out_dir} "
+            f"[dry-run] Targets={targets} out_dir={args.out_dir} "
             f"top_k={args.top_k_per_conformer} mhc_only_mode={args.mhc_only_mode}"
         )
         return 0

@@ -254,6 +254,7 @@ def run_contrastive_design_remote(
     zero_proxy_weights: bool = True,
     soft_liability_penalty: float = 0.0,
     inline_payload: dict[str, Any] | None = None,
+    manifest_text: str | None = None,
 ) -> dict[str, Any]:
     """Run contrastive CDR3 generation on a Modal L4 GPU and persist CSVs to `/runs`."""
     import shutil
@@ -277,22 +278,31 @@ def run_contrastive_design_remote(
     )
 
     t0 = time.perf_counter()
-    manifest = load_design_manifest(REMOTE_MANIFEST_PATH)
-    defaults = manifest.contrastive_defaults
-
-    if model_type not in DEFAULT_MPNN_CHECKPOINTS:
-        raise ValueError(
-            f"Unsupported model_type={model_type!r}; expected one of "
-            f"{sorted(DEFAULT_MPNN_CHECKPOINTS)}."
-        )
-    if sampling_mode not in {"independent", "joint_autoregressive"}:
-        raise ValueError(
-            f"Unsupported sampling_mode={sampling_mode!r}; expected "
-            "'independent' or 'joint_autoregressive'."
-        )
-
     inline_root: Path | None = None
+    manifest_tmp_path: Path | None = None
     try:
+        if manifest_text is not None:
+            inline_base = Path("/tmp/inline_manifests")
+            inline_base.mkdir(parents=True, exist_ok=True)
+            fd_dir = Path(tempfile.mkdtemp(prefix=f"{Path(run_name).name}_", dir=inline_base))
+            manifest_tmp_path = fd_dir / "manifest.json"
+            manifest_tmp_path.write_text(manifest_text, encoding="utf-8")
+            manifest = load_design_manifest(manifest_tmp_path)
+        else:
+            manifest = load_design_manifest(REMOTE_MANIFEST_PATH)
+        defaults = manifest.contrastive_defaults
+
+        if model_type not in DEFAULT_MPNN_CHECKPOINTS:
+            raise ValueError(
+                f"Unsupported model_type={model_type!r}; expected one of "
+                f"{sorted(DEFAULT_MPNN_CHECKPOINTS)}."
+            )
+        if sampling_mode not in {"independent", "joint_autoregressive"}:
+            raise ValueError(
+                f"Unsupported sampling_mode={sampling_mode!r}; expected "
+                "'independent' or 'joint_autoregressive'."
+            )
+
         if inline_payload is not None:
             inline_base = Path("/tmp/inline_scaffolds")
             inline_base.mkdir(parents=True, exist_ok=True)
@@ -411,13 +421,16 @@ def run_contrastive_design_remote(
     finally:
         if inline_root is not None and inline_root.exists():
             shutil.rmtree(inline_root, ignore_errors=True)
+        if manifest_tmp_path is not None and manifest_tmp_path.parent.exists():
+            shutil.rmtree(manifest_tmp_path.parent, ignore_errors=True)
 
 
 @app.local_entrypoint()
 def main(
     run_name: str = "20261220-tcr-design-smoke",
     scaffolds_csv: str = "/runs/20261220-dock-atlas/dock_atlas_scaffolds.csv",
-    targets: str = "YLS,AID",
+    targets: str = "",
+    manifest: str = "",
     backend: str = "ligandmpnn",
     model_type: str = "ligand_mpnn",
     checkpoint_name: str = "",
@@ -444,6 +457,14 @@ def main(
 ) -> None:
     """Launch contrastive CDR3 design on Modal L4 with optional `--smoke-test` guardrail."""
     target_list = [t.strip() for t in targets.split(",") if t.strip()] or None
+    manifest_text: str | None = None
+    if manifest.strip():
+        manifest_path = Path(manifest.strip())
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"Custom manifest file not found: {manifest_path}")
+        manifest_text = manifest_path.read_text(encoding="utf-8")
+        print(f"[tcr_design_gen] Inlining custom manifest {manifest_path}.", flush=True)
+
     local_scaf_path = Path(scaffolds_csv)
     inline_payload: dict[str, Any] | None = None
     if local_scaf_path.is_file():
@@ -483,6 +504,7 @@ def main(
         use_olga=use_olga,
         smoke_test=smoke_test,
         inline_payload=inline_payload,
+        manifest_text=manifest_text,
     )
 
     mirror_dir = (

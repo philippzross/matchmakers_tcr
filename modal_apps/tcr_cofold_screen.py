@@ -64,7 +64,7 @@ PROTENIX_ROOT = f"{WEIGHTS_MOUNT_PATH}/protenix"
 DEFAULT_PROTENIX_MODEL = "protenix_base_default_v1.0.0"
 DEFAULT_BUDGET_USD = 17.0
 DEFAULT_TARGETS_REMOTE_DIR = "/runs/20261220-dock-atlas/targets"
-DEFAULT_SUBMISSION_OUT = "submissions/pross-tfold-smoke.csv"
+DEFAULT_SUBMISSION_OUT = ""
 BOLTZ_CHUNK_SIZE = 20
 
 # Conservative per-job wall-clock estimates on L40S (seconds) for pre-flight budget checks.
@@ -449,7 +449,7 @@ def score_and_export_cofold_remote(
     evaluated_path = run_root / "evaluated_candidates.csv"
     all_conf_path = run_root / "cofold_all_conformer_scores.csv"
     per_engine_path = run_root / "per_engine_evaluated.json"
-    submission_path = run_root / "pross-tfold.csv"
+    submission_path = run_root / f"{manifest.team_slug}.csv"
     report_path = run_root / "validation_report.json"
 
     out_sub, report = export_validated_submission(
@@ -519,6 +519,9 @@ def main(
 ) -> None:
     """Prepare jobs locally, enforce smoke-test + USD budget guardrails, run & score on Modal."""
     manifest = load_design_manifest(manifest_path)
+    effective_submission_out = (
+        submission_out.strip() or f"submissions/{manifest.team_slug}-smoke.csv"
+    )
     default_cap = manifest.budget_guardrails.modal_smoke_max_candidates_per_target
     cap = default_cap if max_candidates_per_target <= 0 else max_candidates_per_target
     effective_msa_dir = msa_dir.strip() or None
@@ -535,6 +538,7 @@ def main(
         include_decoys=include_decoys,
         groove_only=groove_only,
         msa_dir=effective_msa_dir,
+        manifest_dir=Path(manifest_path).resolve().parent,
         use_msa_server=effective_use_msa_server,
         max_candidates_per_target=cap,
     )
@@ -549,7 +553,7 @@ def main(
         "msa_dir": effective_msa_dir,
         "use_msa_server": effective_use_msa_server,
         "targets_remote_dir": targets_remote_dir,
-        "submission_out": submission_out,
+        "submission_out": effective_submission_out,
         "score_only": score_only,
         "job_counts": counts,
         "estimated_cost_usd": est_cost,
@@ -627,7 +631,7 @@ def main(
     per_engine_out.write_text(score_res["per_engine_evaluated_json"], encoding="utf-8")
     report_out.write_text(score_res["validation_report_json"], encoding="utf-8")
 
-    sub_path = Path(submission_out)
+    sub_path = Path(effective_submission_out)
     sub_path.parent.mkdir(parents=True, exist_ok=True)
     sub_path.write_text(score_res["submission_csv"], encoding="utf-8")
 

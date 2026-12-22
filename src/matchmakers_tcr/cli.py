@@ -39,8 +39,20 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_assemble(args: argparse.Namespace) -> int:
+def _resolve_cli_reference(args: argparse.Namespace):
     ref = load_reference(args.ref_dir)
+    manifest_path: Path | None = getattr(args, "manifest", None)
+    if manifest_path is not None:
+        from matchmakers_tcr.pipelines.cofold_screen import reference_for_manifest
+        from matchmakers_tcr.pipelines.schemas import load_design_manifest
+
+        manifest = load_design_manifest(manifest_path)
+        return reference_for_manifest(manifest, ref)
+    return ref
+
+
+def _cmd_assemble(args: argparse.Namespace) -> int:
+    ref = _resolve_cli_reference(args)
     candidates = read_candidates_csv(args.input_csv)
     rows = build_submission_rows(
         candidates,
@@ -59,7 +71,7 @@ def _cmd_assemble(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    ref = load_reference(args.ref_dir)
+    ref = _resolve_cli_reference(args)
     report = validate_submission_csv(
         args.submission_csv,
         ref=ref,
@@ -114,6 +126,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Assign consecutive ranks 1..N per epitope in input row order.",
     )
     p_asm.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional design manifest JSON to scope target epitopes and sizing caps.",
+    )
+    p_asm.add_argument(
         "--no-validate",
         action="store_true",
         help="Skip post-assembly validation.",
@@ -127,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("submission_csv", type=Path, help="Submission CSV file to validate.")
     p_val.add_argument(
         "--team", default=None, help="Assert that every Sample_id uses this team prefix."
+    )
+    p_val.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional design manifest JSON to scope target epitopes and sizing caps.",
     )
     p_val.add_argument(
         "--allow-multiple-teams",

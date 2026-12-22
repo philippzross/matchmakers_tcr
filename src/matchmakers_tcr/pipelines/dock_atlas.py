@@ -38,6 +38,7 @@ from matchmakers_tcr.pipelines.schemas import (
     ScaffoldRecord,
     TargetDesignSpec,
     read_records_csv,
+    resolve_conformer_path,
     write_records_csv,
 )
 from matchmakers_tcr.reference import (
@@ -2639,9 +2640,11 @@ def local_conformer_path(
     cache_dir: Path | str,
     target_id: str,
     conformer: ConformerSpec,
+    *,
+    manifest_dir: Path | str | None = None,
 ) -> Path:
     """Resolve the local cached path for a manifest pMHC conformer mmCIF."""
-    return Path(cache_dir) / "targets" / target_id / Path(conformer.modal_path).name
+    return resolve_conformer_path(conformer, cache_dir, target_id, manifest_dir=manifest_dir)
 
 
 def stage_target_conformers_from_modal(
@@ -2649,6 +2652,7 @@ def stage_target_conformers_from_modal(
     *,
     targets: Sequence[str] | None = None,
     cache_dir: Path | str | None = None,
+    manifest_dir: Path | str | None = None,
     include_eval_conformers: bool = False,
     overwrite: bool = False,
     dry_run: bool = False,
@@ -2669,10 +2673,21 @@ def stage_target_conformers_from_modal(
             else (*tspec.positive_design_conformers, *tspec.negative_eval_conformers)
         )
         for conf in conformers:
-            dest = local_conformer_path(base_dir, tid, conf)
+            dest = local_conformer_path(base_dir, tid, conf, manifest_dir=manifest_dir)
             staged[conf.conformer_id] = dest
+            if conf.local_path:
+                if not dest.is_file():
+                    raise FileNotFoundError(
+                        f"Conformer {conf.conformer_id} specifies local_path="
+                        f"{conf.local_path!r}, but file does not exist at {dest}."
+                    )
+                continue
             if dest.is_file() and not overwrite:
                 continue
+            if not conf.modal_path:
+                raise FileNotFoundError(
+                    f"Conformer {conf.conformer_id} missing at {dest} and has no modal_path."
+                )
             cmd = [
                 modal_bin or "modal",
                 "volume",
@@ -2699,6 +2714,7 @@ def build_dock_atlas(
     *,
     targets: Sequence[str] | None = None,
     out_dir: Path | str | None = None,
+    manifest_dir: Path | str | None = None,
     top_k_per_conformer: int = 15,
     max_per_v_pair: int = 2,
     max_per_v_alpha: int = 3,
@@ -2822,13 +2838,13 @@ def build_dock_atlas(
         tspec = manifest.targets[tid]
         wt_structures: dict[str, StructureData] = {}
         for wt_conf in tspec.negative_eval_conformers:
-            wt_path = local_conformer_path(base_dir, tid, wt_conf)
+            wt_path = local_conformer_path(base_dir, tid, wt_conf, manifest_dir=manifest_dir)
             if not wt_path.is_file():
                 raise FileNotFoundError(f"Missing WT conformer {wt_conf.conformer_id}: {wt_path}")
             wt_structures[wt_conf.conformer_id] = read_structure(wt_path)
 
         for pos_conf in tspec.positive_design_conformers:
-            pos_path = local_conformer_path(base_dir, tid, pos_conf)
+            pos_path = local_conformer_path(base_dir, tid, pos_conf, manifest_dir=manifest_dir)
             if not pos_path.is_file():
                 raise FileNotFoundError(
                     f"Missing positive conformer {pos_conf.conformer_id}: {pos_path}"

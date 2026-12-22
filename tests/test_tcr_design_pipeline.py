@@ -3110,6 +3110,7 @@ def test_run_cofold_screen_score_writes_per_engine_evaluated_json(
         manifest: Any,
         *,
         targets_dir: Any = None,
+        manifest_dir: Any = None,
         sample_agg: str = "median",
     ) -> tuple[list[EvaluatedCandidateRecord], list[AllConformerScoreRecord]]:
         assert sample_agg == "median"
@@ -5917,3 +5918,597 @@ def test_run_contrastive_design_cli_step7_flags() -> None:
     assert custom.sampling_mode == "independent"
     assert custom.soft_liability_penalty == pytest.approx(0.4)
     assert custom.max_per_scaffold == 3
+
+
+# ---------------------------------------------------------------------------
+# Step 9A: Plug-and-play custom-target generalizability
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_template_cif(
+    path: Path,
+    *,
+    v_alpha: str,
+    j_alpha: str,
+    cdr3_alpha: str,
+    v_beta: str,
+    j_beta: str,
+    cdr3_beta: str,
+    peptide_seq: str,
+    crossing_deg: float = 60.0,
+) -> Path:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.dock_atlas import (
+        AA1_TO_3,
+        DEFAULT_HLA_A0201_HEAVY_SEQ,
+        StructureData,
+        write_mmcif,
+    )
+
+    ref = load_reference()
+    base_st = _build_synthetic_tcr_pmhc(crossing_deg=crossing_deg, peptide_seq=peptide_seq)
+    mhc_res = [
+        _make_residue(
+            "A",
+            res.seqid,
+            AA1_TO_3[DEFAULT_HLA_A0201_HEAVY_SEQ[res.seqid - 1]],
+            DEFAULT_HLA_A0201_HEAVY_SEQ[res.seqid - 1],
+            res.ca_coords(),
+        )
+        for res in base_st.chains["A"]
+    ]
+    alpha_seq = assemble_alpha(v_alpha, cdr3_alpha, j_alpha, ref, include_constant=False)
+    beta_seq = assemble_beta(v_beta, cdr3_beta, j_beta, ref, include_constant=False)
+    rad = math.radians(crossing_deg)
+    dx, dy = 8.0 * math.cos(rad), 8.0 * math.sin(rad)
+    va_res = [
+        _make_residue("D", idx + 1, AA1_TO_3[aa], aa, (-dx, -dy, 18.0 + 0.2 * idx))
+        for idx, aa in enumerate(alpha_seq)
+    ]
+    vb_res = [
+        _make_residue("E", idx + 1, AA1_TO_3[aa], aa, (dx, dy, 18.0 + 0.2 * idx))
+        for idx, aa in enumerate(beta_seq)
+    ]
+    st = StructureData(
+        name=path.stem,
+        chains={
+            "A": mhc_res,
+            "B": base_st.chains["B"],
+            "C": base_st.chains["C"],
+            "D": va_res,
+            "E": vb_res,
+        },
+    )
+    return write_mmcif(st, path)
+
+
+def test_custom_target_end_to_end_200_designs(tmp_path: Path) -> None:
+    """Turnkey custom target (NYESO SLLMWITQV vs SLLMWITQA) -> 200 validated ranked designs."""
+    import csv
+    from dataclasses import replace
+
+    from matchmakers_tcr import cli
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        MultiEngineScoringConfig,
+        export_validated_submission,
+        merge_multi_engine_records,
+        prepare_cofold_jobs,
+        select_multi_engine_portfolio,
+    )
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        ContrastiveDesignConfig,
+        MockInverseFoldingBackend,
+        run_contrastive_design_pipeline,
+    )
+    from matchmakers_tcr.pipelines.dock_atlas import (
+        build_dock_atlas,
+        stage_target_conformers_from_modal,
+        write_mmcif,
+    )
+
+    init_mod = _load_script_module("scripts/init_target_manifest.py", "init_target_manifest_cli")
+    target_pep = "SLLMWITQV"
+    neg_pep = "SLLMWITQA"
+
+    raw_dir = tmp_path / "inputs"
+    raw_dir.mkdir()
+    pos0_cif = write_mmcif(
+        _build_synthetic_tcr_pmhc(crossing_deg=55.0, peptide_seq=target_pep),
+        raw_dir / "nyeso_state0.cif",
+    )
+    pos1_cif = write_mmcif(
+        _build_synthetic_tcr_pmhc(crossing_deg=62.0, peptide_seq=target_pep),
+        raw_dir / "nyeso_state1.cif",
+    )
+    neg0_cif = write_mmcif(
+        _build_synthetic_tcr_pmhc(crossing_deg=58.0, peptide_seq=neg_pep),
+        raw_dir / "nyeso_wt0.cif",
+    )
+
+    manifest_path = tmp_path / "custom_manifest.json"
+    rc = init_mod.main(
+        [
+            "--target-id",
+            "NYESO",
+            "--target-cifs",
+            str(pos0_cif),
+            str(pos1_cif),
+            "--negative-cifs",
+            str(neg0_cif),
+            "--weights",
+            "0.5",
+            "0.5",
+            "--hla-allele",
+            "HLA-A*02:01",
+            "--team-slug",
+            "custom-team",
+            "--team-display-name",
+            "Custom Team",
+            "--epitope-number",
+            "1",
+            "--target-count",
+            "200",
+            "--guaranteed-count",
+            "100",
+            "--local-cache-dir",
+            str(tmp_path / "cache"),
+            "--out",
+            str(manifest_path),
+        ]
+    )
+    assert rc == 0
+    manifest = load_design_manifest(manifest_path)
+    tspec = manifest.targets["NYESO"]
+    assert tspec.peptide == target_pep
+    assert tspec.wt_peptide == neg_pep
+    assert tspec.portfolio_weights == {"NYESO_P0": 0.5, "NYESO_P1": 0.5}
+    assert {d.decoy_id for d in manifest.unrelated_decoys} == {"3REW", "7ZUC"}
+
+    # Staging skips local conformers without invoking modal CLI.
+    staged = stage_target_conformers_from_modal(
+        manifest,
+        cache_dir=tmp_path / "stage_cache",
+        manifest_dir=manifest_path.parent,
+        include_eval_conformers=True,
+    )
+    assert set(staged) == {"NYESO_P0", "NYESO_P1", "NYESO_NEG0"}
+
+    # Missing explicit local_path raises FileNotFoundError instead of falling back to modal.
+    missing_conf = replace(tspec.conformers[0], local_path=str(tmp_path / "missing.cif"))
+    broken_manifest = replace(
+        manifest,
+        targets={"NYESO": replace(tspec, conformers=(missing_conf,))},
+    )
+    with pytest.raises(FileNotFoundError, match="local_path"):
+        stage_target_conformers_from_modal(
+            broken_manifest,
+            cache_dir=tmp_path / "stage_cache",
+            include_eval_conformers=True,
+        )
+
+    # Stage 1: build dock atlas locally with 2 distinct TCRAFT template PDBs.
+    tpl_dir = tmp_path / "templates"
+    _make_synthetic_template_cif(
+        tpl_dir / "1AO7.cif",
+        v_alpha="TRAV1-2",
+        j_alpha="TRAJ33",
+        cdr3_alpha="CAVRDSNYQLIW",
+        v_beta="TRBV6-5",
+        j_beta="TRBJ2-7",
+        cdr3_beta="CASSLGQAYEQYF",
+        peptide_seq=target_pep,
+        crossing_deg=55.0,
+    )
+    _make_synthetic_template_cif(
+        tpl_dir / "2BNR.cif",
+        v_alpha="TRAV21",
+        j_alpha="TRAJ20",
+        cdr3_alpha="CAVRPTSGGSYF",
+        v_beta="TRBV28",
+        j_beta="TRBJ2-3",
+        cdr3_beta="CASSYVGNTGELF",
+        peptide_seq=target_pep,
+        crossing_deg=62.0,
+    )
+    atlas_dir = tmp_path / "atlas"
+    scaffolds = build_dock_atlas(
+        manifest,
+        out_dir=atlas_dir,
+        manifest_dir=manifest_path.parent,
+        top_k_per_conformer=2,
+        offline_pdb_dir=tpl_dir,
+        allow_network=False,
+    )
+    assert len(scaffolds) == 4
+    assert {s.positive_conformer_id for s in scaffolds} == {"NYESO_P0", "NYESO_P1"}
+    assert all(Path(s.docked_target_cif).is_file() for s in scaffolds)
+    assert all(Path(s.docked_mhc_only_cif).is_file() for s in scaffolds)
+    assert all(set(json.loads(s.docked_wt_cifs_json)) == {"NYESO_NEG0"} for s in scaffolds)
+
+    # Stage 2: joint autoregressive contrastive design -> >= 240 unique TCRAFT candidates.
+    design_dir = tmp_path / "design"
+    gen_res = run_contrastive_design_pipeline(
+        manifest=manifest,
+        scaffolds=scaffolds,
+        out_dir=design_dir,
+        config=ContrastiveDesignConfig(
+            sampling_mode="joint_autoregressive",
+            n_samples_per_scaffold=100,
+            max_per_scaffold=None,
+            seed=123,
+            score_all_conformers=False,
+        ),
+        if_scorer=MockInverseFoldingBackend(seed=123),
+    )
+    candidates = read_records_csv(gen_res.designed_candidates_csv, DesignedCandidateRecord)
+    assert len(candidates) >= 240
+    by_basin_cand = {
+        b: sum(1 for c in candidates if c.design_conformer_id == b)
+        for b in ("NYESO_P0", "NYESO_P1")
+    }
+    assert by_basin_cand["NYESO_P0"] >= 110
+    assert by_basin_cand["NYESO_P1"] >= 110
+
+    # Stage 3: prepare paired Boltz-2 co-fold jobs (target + wt + decoys).
+    cofold_dir = tmp_path / "cofold"
+    jobs = prepare_cofold_jobs(
+        candidates[:10],
+        manifest,
+        cofold_dir,
+        engines=("boltz2_xray", "boltz2_md"),
+        include_decoys=True,
+        manifest_dir=manifest_path.parent,
+    )
+    conds = {j.condition for j in jobs}
+    assert "target" in conds
+    assert "wt" in conds
+    assert "decoy:3REW" in conds
+    assert "decoy:7ZUC" in conds
+    assert all(j.peptide == target_pep for j in jobs if j.condition == "target")
+    assert all(j.peptide == neg_pep for j in jobs if j.condition == "wt")
+
+    # Build synthetic multi-engine records with selective Triple-T0 vs non-selective hits.
+    xray_recs: list[EvaluatedCandidateRecord] = []
+    md_recs: list[EvaluatedCandidateRecord] = []
+    decoy_recs: list[EvaluatedCandidateRecord] = []
+    protenix_recs: list[EvaluatedCandidateRecord] = []
+    selective_ids: set[str] = set()
+    non_selective_ids: set[str] = set()
+
+    for basin in ("NYESO_P0", "NYESO_P1"):
+        basin_cands = [c for c in candidates if c.design_conformer_id == basin]
+        for idx, cand in enumerate(basin_cands):
+            is_selective = idx < 30
+            if is_selective:
+                selective_ids.add(cand.candidate_id)
+                t_iptm, t_ipae = 0.93 - 0.0005 * idx, 2.1 + 0.01 * idx
+                w_iptm, w_ipae = 0.72, 4.8
+                d_iptm, d_ipae = 0.48, 8.2
+                px_iptm, px_w_iptm, px_d_ipae = 0.90, 0.70, 2.4
+            else:
+                non_selective_ids.add(cand.candidate_id)
+                t_iptm, t_ipae = 0.88 - 0.0002 * idx, 2.9 + 0.005 * idx
+                w_iptm, w_ipae = 0.89, 2.7  # non-selective (WT >= target!)
+                d_iptm, d_ipae = 0.75, 4.0
+                px_iptm, px_w_iptm, px_d_ipae = 0.82, 0.85, -0.5
+
+            common = dict(
+                candidate_id=cand.candidate_id,
+                target_id="NYESO",
+                Epitope=target_pep,
+                V_alpha=cand.V_alpha,
+                V_beta=cand.V_beta,
+                CDR3_alpha=cand.CDR3_alpha,
+                CDR3_beta=cand.CDR3_beta,
+                J_alpha=cand.J_alpha,
+                J_beta=cand.J_beta,
+                design_conformer_id=cand.design_conformer_id,
+                scaffold_id=cand.scaffold_id,
+                target_iptm=t_iptm,
+                target_cdr3_pep_ipae=t_ipae,
+                target_pep_tcr_iptm=t_iptm - 0.03,
+                wt_iptm=w_iptm,
+                wt_cdr3_pep_ipae=w_ipae,
+                wt_pep_tcr_iptm=w_iptm - 0.03,
+                delta_ipae_wt_minus_target=round(w_ipae - t_ipae, 4),
+                delta_iptm_target_minus_wt=round(t_iptm - w_iptm, 4),
+                crossing_angle_deg=56.0,
+                incident_angle_deg=14.0,
+                canonical_polarity=True,
+                pep_contact_fraction=0.38,
+                pep_contacts=108,
+                pep_contacts_p4_p8=82,
+                hydrophobic_mhc=8,
+                contacts_hla_r65=10,
+                mhc_alpha1_fraction=0.50,
+                tcr_com_x_A=4.0,
+                tcr_com_z_A=30.0,
+                pep_hbonds=5,
+                cdr3b_hydrophobic_frac=0.22,
+            )
+            xray_recs.append(EvaluatedCandidateRecord(**common))
+            md_recs.append(EvaluatedCandidateRecord(**common))
+            decoy_recs.append(
+                EvaluatedCandidateRecord(
+                    **{
+                        **common,
+                        "decoy_max_iptm": d_iptm,
+                        "decoy_min_cdr3_pep_ipae": d_ipae,
+                        "delta_decoy_ipae": round(d_ipae - t_ipae, 4),
+                        "decoy_max_pep_tcr_iptm": d_iptm - 0.05,
+                        "delta_decoy_pair_iptm": round((t_iptm - 0.03) - (d_iptm - 0.05), 4),
+                    }
+                )
+            )
+            protenix_recs.append(
+                EvaluatedCandidateRecord(
+                    **{
+                        **common,
+                        "protenix_iptm": px_iptm,
+                        "protenix_wt_iptm": px_w_iptm,
+                        "protenix_delta_iptm": round(px_iptm - px_w_iptm, 4),
+                        "protenix_delta_ipae": px_d_ipae,
+                        "protenix_geom_pass": True,
+                        "protenix_tier0": is_selective,
+                    }
+                )
+            )
+
+    # Stage 4: merge, rank 200 with 50/50 basin balance, export & validate via CLI.
+    me_cfg = MultiEngineScoringConfig()
+    merged, meta_by_id = merge_multi_engine_records(
+        xray_recs,
+        md_recs,
+        decoy_records=decoy_recs,
+        protenix_records=protenix_recs,
+        gates=manifest.geometry_gates,
+        config=me_cfg,
+    )
+    ranked = select_multi_engine_portfolio(
+        merged,
+        manifest,
+        meta_by_id=meta_by_id,
+        config=me_cfg,
+        max_per_scaffold=100,
+        max_per_v_pair=100,
+    )
+    assert len(ranked) == 200
+    assert [r.Rank for r in ranked] == list(range(1, 201))
+
+    # Exact 50/50 basin balance in Ranks 1-100 and 1-200.
+    top100 = ranked[:100]
+    assert sum(1 for r in top100 if r.design_conformer_id == "NYESO_P0") == 50
+    assert sum(1 for r in top100 if r.design_conformer_id == "NYESO_P1") == 50
+    assert sum(1 for r in ranked if r.design_conformer_id == "NYESO_P0") == 100
+    assert sum(1 for r in ranked if r.design_conformer_id == "NYESO_P1") == 100
+
+    # Selective Triple-T0 designs rank strictly ahead of non-selective designs.
+    max_sel_rank = max(r.Rank for r in ranked if r.candidate_id in selective_ids and r.Rank)
+    min_nonsel_rank = min(r.Rank for r in ranked if r.candidate_id in non_selective_ids and r.Rank)
+    assert max_sel_rank == 60
+    assert min_nonsel_rank == 61
+
+    sub_csv = tmp_path / "submissions" / "custom-team.csv"
+    out_path, report = export_validated_submission(ranked, manifest, sub_csv)
+    assert report.is_valid is True
+    assert report.errors == ()
+    assert report.warnings == ()
+
+    # Validate output CSV via `cli.main` with `--manifest` (passes strictly).
+    assert (
+        cli.main(
+            [
+                "validate",
+                str(out_path),
+                "--team",
+                "custom-team",
+                "--manifest",
+                str(manifest_path),
+                "--strict-warnings",
+            ]
+        )
+        == 0
+    )
+    # Without `--manifest`, competition validator strictly rejects non-competition epitope.
+    assert cli.main(["validate", str(out_path), "--team", "custom-team"]) == 1
+
+    # Confirm CSV content has 200 unique designs for SLLMWITQV.
+    with out_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 200
+    assert {r["Epitope"] for r in rows} == {target_pep}
+    assert len({(r["Alpha Sequence"], r["Beta Sequence"]) for r in rows}) == 200
+
+
+def test_custom_target_zero_negative_controls_mhc_only(tmp_path: Path) -> None:
+    """0-negative-control custom target runs MHC-only contrastive mode end-to-end."""
+    from matchmakers_tcr import cli
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        export_validated_submission,
+        prepare_cofold_jobs,
+        select_ranked_portfolio,
+    )
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        ContrastiveDesignConfig,
+        MockInverseFoldingBackend,
+        run_contrastive_design_pipeline,
+    )
+    from matchmakers_tcr.pipelines.dock_atlas import build_dock_atlas, write_mmcif
+
+    init_mod = _load_script_module(
+        "scripts/init_target_manifest.py", "init_target_manifest_mhc_only"
+    )
+    target_pep = "KVAELVHFL"
+    pos_cif = write_mmcif(
+        _build_synthetic_tcr_pmhc(crossing_deg=58.0, peptide_seq=target_pep),
+        tmp_path / "magea3_p0.cif",
+    )
+    manifest_path = tmp_path / "magea3_manifest.json"
+    assert (
+        init_mod.main(
+            [
+                "--target-id",
+                "MAGEA3",
+                "--target-cifs",
+                str(pos_cif),
+                "--team-slug",
+                "mhc-only-team",
+                "--target-count",
+                "10",
+                "--guaranteed-count",
+                "5",
+                "--out",
+                str(manifest_path),
+            ]
+        )
+        == 0
+    )
+    manifest = load_design_manifest(manifest_path)
+    tspec = manifest.targets["MAGEA3"]
+    assert tspec.wt_peptide == ""
+    assert tspec.wt_id == ""
+    assert tspec.portfolio_weights == {"MAGEA3_P0": 1.0}
+    assert len(tspec.negative_eval_conformers) == 0
+
+    tpl_dir = tmp_path / "templates"
+    _make_synthetic_template_cif(
+        tpl_dir / "1AO7.cif",
+        v_alpha="TRAV1-2",
+        j_alpha="TRAJ33",
+        cdr3_alpha="CAVRDSNYQLIW",
+        v_beta="TRBV6-5",
+        j_beta="TRBJ2-7",
+        cdr3_beta="CASSLGQAYEQYF",
+        peptide_seq=target_pep,
+        crossing_deg=58.0,
+    )
+    scaffolds = build_dock_atlas(
+        manifest,
+        out_dir=tmp_path / "atlas",
+        manifest_dir=manifest_path.parent,
+        top_k_per_conformer=1,
+        offline_pdb_dir=tpl_dir,
+        allow_network=False,
+    )
+    assert len(scaffolds) == 1
+    assert scaffolds[0].docked_wt_cifs_json == "{}"
+    assert Path(scaffolds[0].docked_mhc_only_cif).is_file()
+
+    gen_res = run_contrastive_design_pipeline(
+        manifest=manifest,
+        scaffolds=scaffolds,
+        out_dir=tmp_path / "design",
+        config=ContrastiveDesignConfig(
+            sampling_mode="joint_autoregressive",
+            n_samples_per_scaffold=15,
+            max_per_scaffold=None,
+            score_all_conformers=False,
+            seed=7,
+        ),
+        if_scorer=MockInverseFoldingBackend(seed=7),
+    )
+    candidates = read_records_csv(gen_res.designed_candidates_csv, DesignedCandidateRecord)
+    assert len(candidates) >= 10
+    assert all(c.mpnn_wt_ll is None for c in candidates)
+
+    jobs = prepare_cofold_jobs(
+        candidates[:5],
+        manifest,
+        tmp_path / "cofold",
+        engines=("boltz2_xray",),
+        include_decoys=True,
+        manifest_dir=manifest_path.parent,
+    )
+    conds = {j.condition for j in jobs}
+    assert "wt" not in conds
+    assert "target" in conds
+    assert "decoy:3REW" in conds
+
+    eval_recs = [
+        EvaluatedCandidateRecord(
+            candidate_id=c.candidate_id,
+            target_id=c.target_id,
+            Epitope=c.Epitope,
+            V_alpha=c.V_alpha,
+            V_beta=c.V_beta,
+            CDR3_alpha=c.CDR3_alpha,
+            CDR3_beta=c.CDR3_beta,
+            J_alpha=c.J_alpha,
+            J_beta=c.J_beta,
+            design_conformer_id=c.design_conformer_id,
+            scaffold_id=c.scaffold_id,
+            target_iptm=0.90,
+            target_cdr3_pep_ipae=2.4,
+            crossing_angle_deg=58.0,
+            incident_angle_deg=12.0,
+            canonical_polarity=True,
+            pep_contact_fraction=0.35,
+            tcr_com_x_A=3.5,
+            tcr_com_z_A=29.0,
+            final_score=5.0 - 0.1 * i,
+        )
+        for i, c in enumerate(candidates[:10])
+    ]
+    ranked = select_ranked_portfolio(eval_recs, manifest)
+    out_csv, report = export_validated_submission(ranked, manifest, tmp_path / "sub.csv")
+    assert report.is_valid is True
+    assert report.warnings == ()
+    assert (
+        cli.main(
+            [
+                "validate",
+                str(out_csv),
+                "--team",
+                "mhc-only-team",
+                "--manifest",
+                str(manifest_path),
+                "--strict-warnings",
+            ]
+        )
+        == 0
+    )
+
+
+def test_init_target_manifest_validation_and_cli_defaults(tmp_path: Path) -> None:
+    """Validate error checks in init_target_manifest and removal of hardcoded CLI defaults."""
+    from matchmakers_tcr.pipelines.dock_atlas import write_mmcif
+
+    init_mod = _load_script_module("scripts/init_target_manifest.py", "init_target_manifest_val")
+    dock_cli = _load_script_module("scripts/build_dock_atlas.py", "build_dock_atlas_cli_s9")
+    cofold_cli = _load_script_module("scripts/run_cofold_screen.py", "run_cofold_screen_cli_s9")
+
+    assert dock_cli.build_parser().parse_args([]).targets is None
+    assert cofold_cli.build_parser().parse_args(["--mode", "prepare"]).submission_out is None
+
+    c1 = write_mmcif(
+        _build_synthetic_tcr_pmhc(peptide_seq="SLLMWITQV"), tmp_path / "p1.cif"
+    )
+    c2 = write_mmcif(
+        _build_synthetic_tcr_pmhc(peptide_seq="YLQPRTFLL"), tmp_path / "p2.cif"
+    )
+    with pytest.raises(ValueError, match="Inconsistent target peptide"):
+        init_mod.main(
+            [
+                "--target-id",
+                "BAD1",
+                "--target-cifs",
+                str(c1),
+                str(c2),
+                "--out",
+                str(tmp_path / "bad1.json"),
+            ]
+        )
+    with pytest.raises(ValueError, match="same peptide sequence"):
+        init_mod.main(
+            [
+                "--target-id",
+                "BAD2",
+                "--target-cifs",
+                str(c1),
+                "--negative-cifs",
+                str(c1),
+                "--out",
+                str(tmp_path / "bad2.json"),
+            ]
+        )
+
