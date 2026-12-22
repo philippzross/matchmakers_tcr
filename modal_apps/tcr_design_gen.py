@@ -64,9 +64,10 @@ tcr_design_image = with_matchmakers_context(
     )
     .run_commands(
         f"git clone --depth 1 https://github.com/dauparas/LigandMPNN.git {LIGANDMPNN_REPO_DIR}",
-        # Optional olga install (non-fatal on Python 3.12).
-        "pip install --no-cache-dir olga || echo '[warn] optional olga install skipped'",
-        # Optional StatPhysBio/hermes installation (non-fatal so LigandMPNN image always builds).
+        # OLGA 1.2.4/1.3.0 installs cleanly on Python 3.12 with numpy>=1.26,<2 pinned above.
+        "pip install --no-cache-dir olga",
+        # Optional StatPhysBio/hermes installation (requires isolated numpy<2 env / external
+        # weights; kept non-fatal so the LigandMPNN/SolubleMPNN/OLGA image always builds).
         "pip install --no-cache-dir git+https://github.com/StatPhysBio/hermes.git || "
         "echo '[warn] optional hermes install skipped; proxy fallback will be used.'",
     )
@@ -162,6 +163,62 @@ def _rebase_scaffold_paths(scaffolds: list[Any], base_dir: Path) -> list[Any]:
     return rebased
 
 
+def _pack_inline_scaffolds(scaffolds_csv: Path) -> dict[str, Any]:
+    """Bundle a local scaffold CSV and its referenced CIFs for turnkey remote execution."""
+    import csv
+
+    base_dir = scaffolds_csv.parent
+    csv_text = scaffolds_csv.read_text(encoding="utf-8")
+    files: dict[str, bytes] = {}
+
+    def _add_cif(raw_path: str, target_id: str) -> None:
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            return
+        cand = Path(cleaned)
+        resolved: Path | None = None
+        if cand.is_file():
+            resolved = cand
+        else:
+            for alt in (
+                base_dir / cleaned,
+                base_dir / "docked" / target_id / cand.name,
+                base_dir / cand.name,
+            ):
+                if alt.is_file():
+                    resolved = alt
+                    break
+        if resolved is None:
+            raise FileNotFoundError(
+                f"Local scaffold CSV {scaffolds_csv} references missing CIF {raw_path!r} "
+                f"(target={target_id})."
+            )
+        rel_key = f"{target_id}/{resolved.name}"
+        if rel_key not in files:
+            files[rel_key] = resolved.read_bytes()
+
+    reader = csv.DictReader(csv_text.splitlines())
+    for row in reader:
+        target_id = (row.get("target_id") or "").strip()
+        _add_cif(row.get("docked_target_cif") or "", target_id)
+        _add_cif(row.get("docked_mhc_only_cif") or "", target_id)
+        wt_json = (row.get("docked_wt_cifs_json") or "").strip()
+        if wt_json:
+            parsed_wt = json.loads(wt_json)
+            if isinstance(parsed_wt, dict):
+                for v in parsed_wt.values():
+                    _add_cif(str(v), target_id)
+            elif isinstance(parsed_wt, list):
+                for v in parsed_wt:
+                    _add_cif(str(v), target_id)
+
+    return {
+        "csv_name": scaffolds_csv.name,
+        "csv_text": csv_text,
+        "files": files,
+    }
+
+
 @app.function(
     image=tcr_design_image,
     gpu=GPU_FAST,  # L4 — fast inverse-folding logit extraction
@@ -175,7 +232,9 @@ def run_contrastive_design_remote(
     scaffolds_csv: str,
     targets: list[str] | None = None,
     backend: str = "ligandmpnn",
-    checkpoint_name: str = "ligandmpnn_v_32_020_25.pt",
+    model_type: str = "ligand_mpnn",
+    checkpoint_name: str | None = None,
+    sampling_mode: str = "joint_autoregressive",
     n_samples_per_scaffold: int | None = None,
     lambda_wt: float | None = None,
     lambda_mhc: float | None = None,
@@ -193,9 +252,15 @@ def run_contrastive_design_remote(
     max_per_scaffold: int | None = 5,
     margin_anchored: bool = True,
     zero_proxy_weights: bool = True,
+    soft_liability_penalty: float = 0.0,
+    inline_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run contrastive CDR3 generation on a Modal L4 GPU and persist CSVs to `/runs`."""
+    import shutil
+    import tempfile
+
     from matchmakers_tcr.pipelines.contrastive_design import (
+        DEFAULT_MPNN_CHECKPOINTS,
         ContrastiveDesignConfig,
         HermesBackend,
         InverseFoldingScorer,
@@ -215,102 +280,137 @@ def run_contrastive_design_remote(
     manifest = load_design_manifest(REMOTE_MANIFEST_PATH)
     defaults = manifest.contrastive_defaults
 
-    scaffolds_path = Path(scaffolds_csv)
-    if not scaffolds_path.is_file():
-        raise FileNotFoundError(
-            f"Scaffolds CSV not found inside Modal container: {scaffolds_path}. "
-            "Ensure it lives under /runs on the matchmakers-runs volume."
+    if model_type not in DEFAULT_MPNN_CHECKPOINTS:
+        raise ValueError(
+            f"Unsupported model_type={model_type!r}; expected one of "
+            f"{sorted(DEFAULT_MPNN_CHECKPOINTS)}."
+        )
+    if sampling_mode not in {"independent", "joint_autoregressive"}:
+        raise ValueError(
+            f"Unsupported sampling_mode={sampling_mode!r}; expected "
+            "'independent' or 'joint_autoregressive'."
         )
 
-    eff_n_samples = (
-        n_samples_per_scaffold
-        if n_samples_per_scaffold is not None
-        else defaults.n_samples_per_scaffold
-    )
-    eff_max_per_target = max_candidates_per_target
-    if smoke_test:
-        smoke_cap = manifest.budget_guardrails.modal_smoke_max_candidates_per_target
-        eff_max_per_target = (
-            smoke_cap if eff_max_per_target is None else min(eff_max_per_target, smoke_cap)
-        )
-        if n_samples_per_scaffold is None:
-            eff_n_samples = min(eff_n_samples, 15)
+    inline_root: Path | None = None
+    try:
+        if inline_payload is not None:
+            inline_base = Path("/tmp/inline_scaffolds")
+            inline_base.mkdir(parents=True, exist_ok=True)
+            inline_root = Path(tempfile.mkdtemp(prefix=f"{Path(run_name).name}_", dir=inline_base))
+            for rel_key, raw_bytes in inline_payload.get("files", {}).items():
+                dest = inline_root / "docked" / rel_key
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw_bytes)
+            scaffolds_path = inline_root / str(
+                inline_payload.get("csv_name") or "dock_atlas_scaffolds.csv"
+            )
+            scaffolds_path.write_text(str(inline_payload["csv_text"]), encoding="utf-8")
+        else:
+            scaffolds_path = Path(scaffolds_csv)
+            if not scaffolds_path.is_file():
+                raise FileNotFoundError(
+                    f"Scaffolds CSV not found inside Modal container: {scaffolds_path}. "
+                    "Ensure it lives under /runs on the matchmakers-runs volume, or pass a "
+                    "valid local CSV path to inline it automatically."
+                )
 
-    if_scorer: InverseFoldingScorer
-    if backend == "mock":
-        if_scorer = MockInverseFoldingBackend(seed=seed)
-    else:
-        _ensure_ligandmpnn_weights(Path(LIGANDMPNN_WEIGHTS_DIR), checkpoint_name)
-        if_scorer = LigandMPNNBackend(
-            weights_dir=LIGANDMPNN_WEIGHTS_DIR,
-            checkpoint_name=checkpoint_name,
-            ligandmpnn_repo_dir=LIGANDMPNN_REPO_DIR,
+        eff_n_samples = (
+            n_samples_per_scaffold
+            if n_samples_per_scaffold is not None
+            else defaults.n_samples_per_scaffold
+        )
+        eff_max_per_target = max_candidates_per_target
+        if smoke_test:
+            smoke_cap = manifest.budget_guardrails.modal_smoke_max_candidates_per_target
+            eff_max_per_target = (
+                smoke_cap if eff_max_per_target is None else min(eff_max_per_target, smoke_cap)
+            )
+            if n_samples_per_scaffold is None:
+                eff_n_samples = min(eff_n_samples, 15)
+
+        if_scorer: InverseFoldingScorer
+        if backend == "mock":
+            if_scorer = MockInverseFoldingBackend(seed=seed)
+        else:
+            eff_checkpoint = checkpoint_name or DEFAULT_MPNN_CHECKPOINTS[model_type]
+            _ensure_ligandmpnn_weights(Path(LIGANDMPNN_WEIGHTS_DIR), eff_checkpoint)
+            if_scorer = LigandMPNNBackend(
+                weights_dir=LIGANDMPNN_WEIGHTS_DIR,
+                checkpoint_name=eff_checkpoint,
+                model_type=model_type,
+                ligandmpnn_repo_dir=LIGANDMPNN_REPO_DIR,
+                seed=seed,
+            )
+
+        Path(HERMES_WEIGHTS_DIR).mkdir(parents=True, exist_ok=True)
+        physics_scorer = HermesBackend(weights_dir=HERMES_WEIGHTS_DIR, use_hermes=use_hermes)
+        repertoire_prior = VDJNativenessPrior(use_olga=use_olga)
+
+        config = ContrastiveDesignConfig(
+            lambda_wt=defaults.lambda_wt if lambda_wt is None else lambda_wt,
+            lambda_mhc=defaults.lambda_mhc if lambda_mhc is None else lambda_mhc,
+            gamma_repertoire=(
+                defaults.gamma_repertoire if gamma_repertoire is None else gamma_repertoire
+            ),
+            temperature=defaults.temperature if temperature is None else temperature,
+            n_samples_per_scaffold=eff_n_samples,
+            wt_agg="mean" if wt_agg == "mean" else "max",
             seed=seed,
+            disallow_internal_cys=not allow_internal_cys,
+            score_all_conformers=score_all_conformers,
+            max_candidates_per_target=eff_max_per_target,
+            max_per_scaffold=max_per_scaffold,
+            use_multistate_positive=use_multistate_positive,
+            margin_anchored=margin_anchored,
+            model_type=model_type,  # type: ignore[arg-type]
+            sampling_mode=sampling_mode,  # type: ignore[arg-type]
+            zero_proxy_weights=zero_proxy_weights,
+            soft_liability_penalty=soft_liability_penalty,
         )
 
-    Path(HERMES_WEIGHTS_DIR).mkdir(parents=True, exist_ok=True)
-    physics_scorer = HermesBackend(weights_dir=HERMES_WEIGHTS_DIR, use_hermes=use_hermes)
-    repertoire_prior = VDJNativenessPrior(use_olga=use_olga)
+        scaffolds = read_records_csv(
+            scaffolds_path, ScaffoldRecord, required_columns=DOCK_ATLAS_COLUMNS
+        )
+        scaffolds = _rebase_scaffold_paths(scaffolds, scaffolds_path.parent)
+        out_dir = Path(RUNS_MOUNT_PATH) / run_name / "gen"
 
-    config = ContrastiveDesignConfig(
-        lambda_wt=defaults.lambda_wt if lambda_wt is None else lambda_wt,
-        lambda_mhc=defaults.lambda_mhc if lambda_mhc is None else lambda_mhc,
-        gamma_repertoire=(
-            defaults.gamma_repertoire if gamma_repertoire is None else gamma_repertoire
-        ),
-        temperature=defaults.temperature if temperature is None else temperature,
-        n_samples_per_scaffold=eff_n_samples,
-        wt_agg="mean" if wt_agg == "mean" else "max",
-        seed=seed,
-        disallow_internal_cys=not allow_internal_cys,
-        score_all_conformers=score_all_conformers,
-        max_candidates_per_target=eff_max_per_target,
-        max_per_scaffold=max_per_scaffold,
-        use_multistate_positive=use_multistate_positive,
-        margin_anchored=margin_anchored,
-        zero_proxy_weights=zero_proxy_weights,
-    )
+        result = run_contrastive_design_pipeline(
+            manifest=manifest,
+            scaffolds=scaffolds,
+            out_dir=out_dir,
+            config=config,
+            targets=targets,
+            if_scorer=if_scorer,
+            physics_scorer=physics_scorer,
+            repertoire_prior=repertoire_prior,
+        )
 
-    scaffolds = read_records_csv(
-        scaffolds_path, ScaffoldRecord, required_columns=DOCK_ATLAS_COLUMNS
-    )
-    scaffolds = _rebase_scaffold_paths(scaffolds, scaffolds_path.parent)
-    out_dir = Path(RUNS_MOUNT_PATH) / run_name / "gen"
+        weights_vol.commit()
+        runs_vol.commit()
 
-    result = run_contrastive_design_pipeline(
-        manifest=manifest,
-        scaffolds=scaffolds,
-        out_dir=out_dir,
-        config=config,
-        targets=targets,
-        if_scorer=if_scorer,
-        physics_scorer=physics_scorer,
-        repertoire_prior=repertoire_prior,
-    )
-
-    weights_vol.commit()
-    runs_vol.commit()
-
-    elapsed_total = round(time.perf_counter() - t0, 2)
-    payload: dict[str, Any] = {
-        "run_name": run_name,
-        "remote_out_dir": str(out_dir),
-        "designed_candidates_csv": str(result.designed_candidates_csv),
-        "all_conformer_scores_csv": (
-            str(result.all_conformer_scores_csv) if result.all_conformer_scores_csv else None
-        ),
-        "summary_json": str(result.summary_json),
-        "smoke_test": smoke_test,
-        "elapsed_total_sec": elapsed_total,
-        "stats": result.stats,
-        "designed_candidates_text": result.designed_candidates_csv.read_text(encoding="utf-8"),
-        "all_conformer_scores_text": (
-            result.all_conformer_scores_csv.read_text(encoding="utf-8")
-            if result.all_conformer_scores_csv
-            else None
-        ),
-    }
-    return payload
+        elapsed_total = round(time.perf_counter() - t0, 2)
+        payload: dict[str, Any] = {
+            "run_name": run_name,
+            "remote_out_dir": str(out_dir),
+            "designed_candidates_csv": str(result.designed_candidates_csv),
+            "all_conformer_scores_csv": (
+                str(result.all_conformer_scores_csv) if result.all_conformer_scores_csv else None
+            ),
+            "summary_json": str(result.summary_json),
+            "smoke_test": smoke_test,
+            "elapsed_total_sec": elapsed_total,
+            "stats": result.stats,
+            "designed_candidates_text": result.designed_candidates_csv.read_text(encoding="utf-8"),
+            "all_conformer_scores_text": (
+                result.all_conformer_scores_csv.read_text(encoding="utf-8")
+                if result.all_conformer_scores_csv
+                else None
+            ),
+        }
+        return payload
+    finally:
+        if inline_root is not None and inline_root.exists():
+            shutil.rmtree(inline_root, ignore_errors=True)
 
 
 @app.local_entrypoint()
@@ -319,6 +419,9 @@ def main(
     scaffolds_csv: str = "/runs/20261220-dock-atlas/dock_atlas_scaffolds.csv",
     targets: str = "YLS,AID",
     backend: str = "ligandmpnn",
+    model_type: str = "ligand_mpnn",
+    checkpoint_name: str = "",
+    sampling_mode: str = "joint_autoregressive",
     n_samples_per_scaffold: int = 0,
     lambda_wt: float = -1.0,
     lambda_mhc: float = -1.0,
@@ -333,6 +436,7 @@ def main(
     max_per_scaffold: int = 5,
     margin_anchored: bool = True,
     zero_proxy_weights: bool = True,
+    soft_liability_penalty: float = 0.0,
     use_hermes: bool = True,
     use_olga: bool = True,
     smoke_test: bool = False,
@@ -340,11 +444,24 @@ def main(
 ) -> None:
     """Launch contrastive CDR3 design on Modal L4 with optional `--smoke-test` guardrail."""
     target_list = [t.strip() for t in targets.split(",") if t.strip()] or None
+    local_scaf_path = Path(scaffolds_csv)
+    inline_payload: dict[str, Any] | None = None
+    if local_scaf_path.is_file():
+        inline_payload = _pack_inline_scaffolds(local_scaf_path)
+        print(
+            f"[tcr_design_gen] Inlining local scaffold CSV {local_scaf_path} with "
+            f"{len(inline_payload['files'])} CIF file(s).",
+            flush=True,
+        )
+
     payload = run_contrastive_design_remote.remote(
         run_name=run_name,
         scaffolds_csv=scaffolds_csv,
         targets=target_list,
         backend=backend,
+        model_type=model_type,
+        checkpoint_name=checkpoint_name.strip() or None,
+        sampling_mode=sampling_mode,
         n_samples_per_scaffold=n_samples_per_scaffold if n_samples_per_scaffold > 0 else None,
         lambda_wt=lambda_wt if lambda_wt >= 0.0 else None,
         lambda_mhc=lambda_mhc if lambda_mhc >= 0.0 else None,
@@ -361,9 +478,11 @@ def main(
         max_per_scaffold=max_per_scaffold if max_per_scaffold > 0 else None,
         margin_anchored=margin_anchored,
         zero_proxy_weights=zero_proxy_weights,
+        soft_liability_penalty=soft_liability_penalty,
         use_hermes=use_hermes,
         use_olga=use_olga,
         smoke_test=smoke_test,
+        inline_payload=inline_payload,
     )
 
     mirror_dir = (

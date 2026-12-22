@@ -61,8 +61,19 @@ NUM_AA: int = len(AA_ALPHABET)
 # Developability motif regexes matching matchmakers_tcr.validation.
 NGLYC_PATTERN: re.Pattern[str] = re.compile(r"N[^P][ST]")
 HOMOPOLYMER_PATTERN: re.Pattern[str] = re.compile(r"(.)\1{3,}")
+# Soft chemical degradation motifs tracked for soluble biologics (not hard warnings).
+DEAMIDATION_PATTERN: re.Pattern[str] = re.compile(r"N[GS]")
+ISOMERIZATION_PATTERN: re.Pattern[str] = re.compile(r"DG")
 
 WtAggMode = Literal["max", "mean"]
+ModelType = Literal["ligand_mpnn", "soluble_mpnn", "protein_mpnn"]
+SamplingMode = Literal["independent", "joint_autoregressive"]
+
+DEFAULT_MPNN_CHECKPOINTS: dict[str, str] = {
+    "ligand_mpnn": "ligandmpnn_v_32_020_25.pt",
+    "soluble_mpnn": "solublempnn_v_48_020.pt",
+    "protein_mpnn": "proteinmpnn_v_48_020.pt",
+}
 
 # Canonical human TCR CDR3 interior amino-acid log-frequency biases derived
 # from public TCRα/β junction distributions (used as a fallback prior when
@@ -482,6 +493,8 @@ class DevelopabilityCheck:
     gly_pro_frac: float = 0.0
     has_high_hydrophobicity: bool = False
     is_poly_gly_pro_depleted: bool = False
+    soft_liability_motifs: tuple[str, ...] = ()
+    soft_liability_count: int = 0
 
     @property
     def warnings_count(self) -> int:
@@ -518,6 +531,10 @@ def filter_developability_and_tcraft(
     - `POLY_GLY_PRO_DEPLETED`: Gly/Pro interior fraction > 0.55 or fewer than 2
       polar/charged/aromatic contact residues (rejecting 9ZEP/9ZER/9ZES-style
       non-signaling poly-Gly germline clamps).
+
+    Also tracks soft soluble-biologic chemical degradation motifs (`DEAMIDATION_NG`,
+    `DEAMIDATION_NS`, `ISOMERIZATION_DG`) separately in `soft_liability_motifs` and
+    `soft_liability_count` without adding them to hard `warnings`.
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -547,9 +564,17 @@ def filter_developability_and_tcraft(
     has_nglyc = bool(NGLYC_PATTERN.search(cdr3))
     has_homopolymer = bool(HOMOPOLYMER_PATTERN.search(cdr3))
 
+    cdr3_upper = cdr3.strip().upper()
+    soft_motifs: list[str] = []
+    for match in DEAMIDATION_PATTERN.finditer(cdr3_upper):
+        motif = match.group(0)
+        soft_motifs.append("DEAMIDATION_NG" if motif == "NG" else "DEAMIDATION_NS")
+    for _match in ISOMERIZATION_PATTERN.finditer(cdr3_upper):
+        soft_motifs.append("ISOMERIZATION_DG")
+
     hydro_frac = compute_cdr3_hydrophobic_fraction(cdr3)
     gp_frac = compute_cdr3_gly_pro_fraction(cdr3)
-    inner = cdr3.strip().upper()[1:-1] if len(cdr3.strip()) >= 3 else cdr3.strip().upper()
+    inner = cdr3_upper[1:-1] if len(cdr3_upper) >= 3 else cdr3_upper
     n_functional = sum(1 for aa in inner if aa in _CDR3_FUNCTIONAL_CONTACT_AAS)
 
     has_high_hydro = (
@@ -590,6 +615,8 @@ def filter_developability_and_tcraft(
         gly_pro_frac=gp_frac,
         has_high_hydrophobicity=has_high_hydro,
         is_poly_gly_pro_depleted=is_poly_gp_depleted,
+        soft_liability_motifs=tuple(soft_motifs),
+        soft_liability_count=len(soft_motifs),
     )
 
 
@@ -979,9 +1006,34 @@ class RepertoirePrior(Protocol):
     ) -> float: ...
 
 
+@runtime_checkable
+class BackboneRemodeler(Protocol):
+    """Protocol for pluggable CDR3 loop-length remodeling (e.g. RFdiffusion / BoltzGen)."""
+
+    def remodel_cdr3_backbones(
+        self,
+        scaffold: ScaffoldRecord,
+        target_lengths: Sequence[tuple[int, int]],
+    ) -> list[ScaffoldRecord]: ...
+
+
 # ---------------------------------------------------------------------------
 # Inverse-folding backends (LigandMPNN + deterministic CPU mock)
 # ---------------------------------------------------------------------------
+
+
+def _interleaved_cdr3_schedule(
+    len_a: int, len_b: int
+) -> list[tuple[Literal["alpha", "beta"], int]]:
+    """Build deterministic interleaved CDR3α/β interior decoding steps."""
+    schedule: list[tuple[Literal["alpha", "beta"], int]] = []
+    max_len = max(len_a, len_b)
+    for idx in range(max_len):
+        if idx < len_a:
+            schedule.append(("alpha", idx))
+        if idx < len_b:
+            schedule.append(("beta", idx))
+    return schedule
 
 
 def _deterministic_logit_row(tag: str, salt: int) -> list[float]:
@@ -1066,6 +1118,185 @@ class MockInverseFoldingBackend:
         alpha_lp, beta_lp = self.score_cdr3_position_log_probs(cif_path, cdr3a_span, cdr3b_span)
         return compute_sequence_mean_ll(cdr3_alpha, cdr3_beta, alpha_lp, beta_lp)
 
+    def sample_joint_contrastive_pairs(
+        self,
+        target_cifs: Sequence[str],
+        wt_cifs: Sequence[str],
+        mhc_cif: str | None,
+        cdr3a_span: CDR3ResidueSpan,
+        cdr3b_span: CDR3ResidueSpan,
+        n_samples: int,
+        *,
+        target_weights: Sequence[float] | None = None,
+        prior_lp_a: Sequence[Sequence[float]] | None = None,
+        prior_lp_b: Sequence[Sequence[float]] | None = None,
+        lambda_wt: float = 0.7,
+        lambda_mhc: float = 0.4,
+        gamma_repertoire: float = 0.25,
+        wt_agg: WtAggMode = "max",
+        temperature: float = 0.2,
+        seed: int = 42,
+        margin_anchored: bool = True,
+        min_length: int = 10,
+        max_length: int = 18,
+        disallow_internal_cys: bool = True,
+        disallow_nglyc: bool = True,
+        disallow_homopolymer: bool = True,
+        max_cdr3b_hydrophobic_frac: float | None = 0.45,
+        max_cdr3b_gly_pro_frac: float | None = 0.55,
+    ) -> list[tuple[str, str]]:
+        """Simulate interleaved α+β autoregressive contrastive decoding on CPU."""
+        if n_samples <= 0:
+            return []
+        if not target_cifs:
+            raise ValueError("target_cifs must contain at least one structure path.")
+
+        len_a = cdr3a_span.interior_length
+        len_b = cdr3b_span.interior_length
+        if not (min_length <= len_a + 2 <= max_length):
+            raise ValueError(
+                f"CDR3 alpha total length {len_a + 2} must be between "
+                f"{min_length} and {max_length}."
+            )
+        if not (min_length <= len_b + 2 <= max_length):
+            raise ValueError(
+                f"CDR3 beta total length {len_b + 2} must be between {min_length} and {max_length}."
+            )
+
+        t_lp_a_list: list[list[list[float]]] = []
+        t_lp_b_list: list[list[list[float]]] = []
+        for t_cif in target_cifs:
+            ta, tb = self.score_cdr3_position_log_probs(t_cif, cdr3a_span, cdr3b_span)
+            t_lp_a_list.append(ta)
+            t_lp_b_list.append(tb)
+
+        w_lp_a_list: list[list[list[float]]] = []
+        w_lp_b_list: list[list[list[float]]] = []
+        for w_cif in wt_cifs:
+            wa, wb = self.score_cdr3_position_log_probs(w_cif, cdr3a_span, cdr3b_span)
+            w_lp_a_list.append(wa)
+            w_lp_b_list.append(wb)
+
+        m_lp_a: list[list[float]] | None = None
+        m_lp_b: list[list[float]] | None = None
+        if mhc_cif:
+            m_lp_a, m_lp_b = self.score_cdr3_position_log_probs(mhc_cif, cdr3a_span, cdr3b_span)
+
+        eff_weights = target_weights if len(t_lp_a_list) > 1 else None
+        base_a = compute_contrastive_logits(
+            t_lp_a_list if len(t_lp_a_list) > 1 else t_lp_a_list[0],
+            w_lp_a_list,
+            m_lp_a,
+            prior_lp_a,
+            lambda_wt=lambda_wt,
+            lambda_mhc=lambda_mhc,
+            gamma_repertoire=gamma_repertoire,
+            wt_agg=wt_agg,
+            target_weights=eff_weights,
+            disallow_internal_cys=disallow_internal_cys,
+            normalize_inputs=False,
+            margin_anchored=margin_anchored,
+        )
+        base_b = compute_contrastive_logits(
+            t_lp_b_list if len(t_lp_b_list) > 1 else t_lp_b_list[0],
+            w_lp_b_list,
+            m_lp_b,
+            prior_lp_b,
+            lambda_wt=lambda_wt,
+            lambda_mhc=lambda_mhc,
+            gamma_repertoire=gamma_repertoire,
+            wt_agg=wt_agg,
+            target_weights=eff_weights,
+            disallow_internal_cys=disallow_internal_cys,
+            normalize_inputs=False,
+            margin_anchored=margin_anchored,
+        )
+
+        schedule = _interleaved_cdr3_schedule(len_a, len_b)
+        rng = random.Random(seed)
+        max_attempts = 1 if temperature <= 0.0 else max(300, n_samples * 35)
+        results: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        for _ in range(max_attempts):
+            if len(results) >= n_samples:
+                break
+            alpha_chars: list[str] = []
+            beta_chars: list[str] = []
+            prefix_a = cdr3a_span.v_anchor
+            prefix_b = cdr3b_span.v_anchor
+            for chain, pos in schedule:
+                base_row = base_a[pos] if chain == "alpha" else base_b[pos]
+                partner_last = (
+                    (beta_chars[-1] if beta_chars else "")
+                    if chain == "alpha"
+                    else (alpha_chars[-1] if alpha_chars else "")
+                )
+                # Deterministic mild coupling from the partner loop's most recent residue.
+                if partner_last:
+                    coupling = _deterministic_logit_row(
+                        f"couple:{chain}:{pos}:{partner_last}", self._seed + 31
+                    )
+                    coupled_row = [
+                        (float(bv) + 0.15 * cv if math.isfinite(float(bv)) else -math.inf)
+                        for bv, cv in zip(base_row, coupling, strict=True)
+                    ]
+                else:
+                    coupled_row = list(base_row)
+
+                probs = softmax_row(coupled_row, temperature=temperature)
+                prefix = prefix_a if chain == "alpha" else prefix_b
+                step_probs = _mask_step_for_motifs(
+                    probs,
+                    prefix,
+                    disallow_nglyc=disallow_nglyc,
+                    disallow_homopolymer=disallow_homopolymer,
+                )
+                aa = AA_ALPHABET[_sample_categorical(step_probs, rng)]
+                if chain == "alpha":
+                    alpha_chars.append(aa)
+                    prefix_a += aa
+                else:
+                    beta_chars.append(aa)
+                    prefix_b += aa
+
+            cdr3_a = cdr3a_span.v_anchor + "".join(alpha_chars) + cdr3a_span.j_anchor
+            cdr3_b = cdr3b_span.v_anchor + "".join(beta_chars) + cdr3b_span.j_anchor
+            pair = (cdr3_a, cdr3_b)
+            if pair in seen:
+                continue
+
+            chk_a = filter_developability_and_tcraft(
+                cdr3_a,
+                chain="alpha",
+                expected_v_anchor=cdr3a_span.v_anchor,
+                expected_j_anchor=cdr3a_span.j_anchor,
+                min_length=min_length,
+                max_length=max_length,
+                disallow_internal_cys=disallow_internal_cys,
+                disallow_nglyc=disallow_nglyc,
+                disallow_homopolymer=disallow_homopolymer,
+            )
+            chk_b = filter_developability_and_tcraft(
+                cdr3_b,
+                chain="beta",
+                expected_v_anchor=cdr3b_span.v_anchor,
+                expected_j_anchor=cdr3b_span.j_anchor,
+                min_length=min_length,
+                max_length=max_length,
+                disallow_internal_cys=disallow_internal_cys,
+                disallow_nglyc=disallow_nglyc,
+                disallow_homopolymer=disallow_homopolymer,
+                max_cdr3b_hydrophobic_frac=max_cdr3b_hydrophobic_frac,
+                max_cdr3b_gly_pro_frac=max_cdr3b_gly_pro_frac,
+            )
+            if not (chk_a.passes_clean and chk_b.passes_clean):
+                continue
+
+            seen.add(pair)
+            results.append(pair)
+        return results
+
 
 class LigandMPNNBackend:
     """Modular LigandMPNN wrapper extracting masked CDR3α/β conditional log-probabilities.
@@ -1082,29 +1313,36 @@ class LigandMPNNBackend:
     def __init__(
         self,
         weights_dir: str | Path = "/weights/ligandmpnn",
-        checkpoint_name: str = "ligandmpnn_v_32_020_25.pt",
+        checkpoint_name: str | None = None,
         model_type: str = "ligand_mpnn",
         device: str | None = None,
         ligandmpnn_repo_dir: str | Path | None = None,
         seed: int = 42,
         use_cache: bool = True,
     ) -> None:
+        if model_type not in DEFAULT_MPNN_CHECKPOINTS:
+            raise ValueError(
+                f"Unsupported model_type={model_type!r}; expected one of "
+                f"{sorted(DEFAULT_MPNN_CHECKPOINTS)}."
+            )
         self.weights_dir = Path(weights_dir)
-        self.checkpoint_name = checkpoint_name
         self.model_type = model_type
+        self.checkpoint_name = checkpoint_name or DEFAULT_MPNN_CHECKPOINTS[model_type]
         self.device_override = device
         self.ligandmpnn_repo_dir = Path(ligandmpnn_repo_dir) if ligandmpnn_repo_dir else None
         self.seed = seed
         self.use_cache = use_cache
         self._model: Any | None = None
         self._device: Any | None = None
+        self._data_utils: Any | None = None
+        self._model_utils: Any | None = None
         self._cache: dict[
             tuple[str, int, int, int, int], tuple[list[list[float]], list[list[float]]]
         ] = {}
 
     @property
     def engine_name(self) -> str:
-        return "ligandmpnn"
+        return self.model_type.replace("_", "")
 
     def _resolve_checkpoint(self) -> Path:
         candidates = [
@@ -1155,7 +1393,13 @@ class LigandMPNNBackend:
             device_str = self.device_override or ("cuda" if torch.cuda.is_available() else "cpu")
             self._device = torch.device(device_str)
             checkpoint = torch.load(str(ckpt_path), map_location=self._device, weights_only=False)
-            k_neighbors = int(checkpoint.get("num_edges", 32))
+            is_ligand = self.model_type == "ligand_mpnn"
+            default_edges = 32 if is_ligand else 48
+            k_neighbors = int(checkpoint.get("num_edges", default_edges))
+            # Match upstream dauparas/LigandMPNN/run.py lines 68-88:
+            # non-ligand checkpoints (soluble_mpnn / protein_mpnn) use atom_context_num=1
+            # and disable side-chain atom context.
+            atom_context_num = int(checkpoint.get("atom_context_num", 25)) if is_ligand else 1
             model = model_utils.ProteinMPNN(
                 node_features=128,
                 edge_features=128,
@@ -1165,13 +1409,15 @@ class LigandMPNNBackend:
                 k_neighbors=k_neighbors,
                 device=self._device,
                 model_type=self.model_type,
-                atom_context_num=int(checkpoint.get("atom_context_num", 25)),
-                ligand_mpnn_use_side_chain_context=(self.model_type == "ligand_mpnn"),
+                atom_context_num=atom_context_num,
+                ligand_mpnn_use_side_chain_context=is_ligand,
             )
             model.load_state_dict(checkpoint["model_state_dict"])
             model.to(self._device)
             model.eval()
             self._model = model
+        self._data_utils = data_utils
+        self._model_utils = model_utils
         return self._model, self._device, data_utils
 
     def _convert_cif_to_pdb_and_map(
@@ -1343,6 +1589,430 @@ class LigandMPNNBackend:
     ) -> float:
         alpha_lp, beta_lp = self.score_cdr3_position_log_probs(cif_path, cdr3a_span, cdr3b_span)
         return compute_sequence_mean_ll(cdr3_alpha, cdr3_beta, alpha_lp, beta_lp)
+
+    def _encode_fixed_twin(
+        self,
+        cif_path: str,
+        cdr3a_span: CDR3ResidueSpan,
+        cdr3b_span: CDR3ResidueSpan,
+        schedule: Sequence[tuple[Literal["alpha", "beta"], int]],
+    ) -> dict[str, Any]:
+        """Encode one twin CIF once and run Phase 1 fixed-residue decoding at B=1."""
+        import torch
+
+        path = Path(cif_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"Structure CIF not found for LigandMPNN decoding: {cif_path}")
+
+        model, device, data_utils = self._ensure_loaded()
+        cat_neighbors_nodes = self._model_utils.cat_neighbors_nodes
+        is_ligand = self.model_type == "ligand_mpnn"
+
+        pdb_path, keys_a, keys_b = self._convert_cif_to_pdb_and_map(path, cdr3a_span, cdr3b_span)
+        try:
+            protein_dict, _, _, icodes, _ = data_utils.parse_PDB(
+                pdb_path,
+                device=device,
+                chains=[],
+                parse_all_atoms=is_ligand,
+                parse_atoms_with_zero_occupancy=False,
+            )
+            encoded_residues = [
+                f"{protein_dict['chain_letters'][idx]}{int(protein_dict['R_idx'][idx])}{icodes[idx]}"
+                for idx in range(len(protein_dict["R_idx"]))
+            ]
+            res_to_pos = {k: idx for idx, k in enumerate(encoded_residues)}
+            design_set = set(keys_a) | set(keys_b)
+
+            chain_mask = torch.tensor(
+                [1.0 if k in design_set else 0.0 for k in encoded_residues],
+                dtype=torch.float32,
+                device=device,
+            )
+            protein_dict["chain_mask"] = chain_mask
+
+            feature_dict = data_utils.featurize(
+                protein_dict,
+                cutoff_for_score=8.0,
+                use_atom_context=is_ligand,
+                number_of_ligand_atoms=25,
+                model_type=self.model_type,
+            )
+            n_res = len(encoded_residues)
+
+            # Map synchronized interleaved (chain, offset) schedule onto this twin's indices.
+            design_indices: list[int] = []
+            for chain, offset in schedule:
+                key = keys_a[offset] if chain == "alpha" else keys_b[offset]
+                if key not in res_to_pos:
+                    raise KeyError(
+                        f"CDR3 residue key {key!r} missing after LigandMPNN PDB parse of "
+                        f"{cif_path}."
+                    )
+                design_indices.append(res_to_pos[key])
+            design_pos_set = set(design_indices)
+            fixed_indices = [idx for idx in range(n_res) if idx not in design_pos_set]
+
+            # Mask native template CDR3 identities so epitope template biases cannot leak.
+            s_true = feature_dict["S"].clone()
+            for idx in design_indices:
+                s_true[:, idx] = 20  # 'X'
+            feature_dict["S"] = s_true
+            feature_dict["batch_size"] = 1
+            feature_dict["symmetry_residues"] = [[]]
+            feature_dict["randn"] = torch.zeros([1, n_res], device=device)
+
+            with torch.no_grad():
+                h_v, h_e, e_idx = model.encode(feature_dict)
+                h_v = h_v[:1]
+                h_e = h_e[:1]
+                e_idx = e_idx[:1]
+                mask = feature_dict["mask"][:1].float()
+                s_true = s_true[:1].long()
+
+                # Build exact causal decoding order: all fixed positions first, then
+                # synchronized interleaved CDR3α+β interior positions.
+                order_list = fixed_indices + design_indices
+                decoding_order = torch.tensor([order_list], dtype=torch.long, device=device)
+                mask_size = e_idx.shape[1]
+                perm = torch.nn.functional.one_hot(decoding_order, num_classes=mask_size).float()
+                tri_strict = 1.0 - torch.triu(
+                    torch.ones(mask_size, mask_size, device=device, dtype=torch.float32)
+                )
+                order_mask_backward = torch.einsum("ij,biq,bjp->bqp", tri_strict, perm, perm)
+                mask_attend = torch.gather(order_mask_backward, 2, e_idx).unsqueeze(-1)
+                mask_1d = mask.view([1, mask_size, 1, 1])
+                mask_bw = mask_1d * mask_attend
+                mask_fw = mask_1d * (1.0 - mask_attend)
+
+                h_s = torch.zeros_like(h_v)
+                s_seq = torch.zeros((1, mask_size), dtype=torch.long, device=device)
+                h_v_stack = [h_v] + [
+                    torch.zeros_like(h_v, device=device) for _ in model.decoder_layers
+                ]
+
+                h_ex_encoder = cat_neighbors_nodes(torch.zeros_like(h_s), h_e, e_idx)
+                h_exv_encoder = cat_neighbors_nodes(h_v, h_ex_encoder, e_idx)
+                h_exv_encoder_fw = mask_fw * h_exv_encoder
+
+                # Phase 1: Decode all fixed residues once at B=1 (mathematically identical
+                # to running at full batch size B since fixed context is shared, and ~B× faster).
+                for pos in fixed_indices:
+                    e_idx_t = e_idx[:, pos : pos + 1, :]
+                    h_e_t = h_e[:, pos : pos + 1, :, :]
+                    h_es_t = cat_neighbors_nodes(h_s, h_e_t, e_idx_t)
+                    h_exv_enc_t = h_exv_encoder_fw[:, pos : pos + 1, :, :]
+                    mask_t = mask[:, pos : pos + 1]
+                    mask_bw_t = mask_bw[:, pos : pos + 1, :, :]
+                    for layer_idx, layer in enumerate(model.decoder_layers):
+                        h_esv_dec_t = cat_neighbors_nodes(h_v_stack[layer_idx], h_es_t, e_idx_t)
+                        h_v_t = h_v_stack[layer_idx][:, pos : pos + 1, :]
+                        h_esv_t = mask_bw_t * h_esv_dec_t + h_exv_enc_t
+                        h_v_stack[layer_idx + 1][:, pos : pos + 1, :] = layer(
+                            h_v_t, h_esv_t, mask_V=mask_t
+                        )
+                    s_t = s_true[:, pos]
+                    s_seq[:, pos] = s_t
+                    h_s[:, pos, :] = model.W_s(s_t)
+
+            return {
+                "h_v_stack_1": h_v_stack,
+                "h_s_1": h_s,
+                "s_1": s_seq,
+                "h_e_1": h_e,
+                "e_idx_1": e_idx,
+                "mask_1": mask,
+                "mask_bw_1": mask_bw,
+                "h_exv_encoder_fw_1": h_exv_encoder_fw,
+                "design_indices": design_indices,
+            }
+        finally:
+            Path(pdb_path).unlink(missing_ok=True)
+
+    def sample_joint_contrastive_pairs(
+        self,
+        target_cifs: Sequence[str],
+        wt_cifs: Sequence[str],
+        mhc_cif: str | None,
+        cdr3a_span: CDR3ResidueSpan,
+        cdr3b_span: CDR3ResidueSpan,
+        n_samples: int,
+        *,
+        target_weights: Sequence[float] | None = None,
+        prior_lp_a: Sequence[Sequence[float]] | None = None,
+        prior_lp_b: Sequence[Sequence[float]] | None = None,
+        lambda_wt: float = 0.7,
+        lambda_mhc: float = 0.4,
+        gamma_repertoire: float = 0.25,
+        wt_agg: WtAggMode = "max",
+        temperature: float = 0.2,
+        seed: int = 42,
+        margin_anchored: bool = True,
+        min_length: int = 10,
+        max_length: int = 18,
+        disallow_internal_cys: bool = True,
+        disallow_nglyc: bool = True,
+        disallow_homopolymer: bool = True,
+        max_cdr3b_hydrophobic_frac: float | None = 0.45,
+        max_cdr3b_gly_pro_frac: float | None = 0.55,
+    ) -> list[tuple[str, str]]:
+        """Jointly decode CDR3α+β via synchronized multi-twin autoregressive contrastive steps.
+
+        Each unique CIF across target, WT, and MHC-only twins is encoded once and decoded
+        through its fixed residues at batch size ``B=1`` (Phase 1). Phase 2 expands only the
+        mutable decoder buffers to batch size ``B`` (keeping 4D encoder tensors at ``B=1`` with
+        zero-copy ``.expand`` slicing) and steps through interleaved CDR3α/β interior positions
+        so the α–β loop interface co-adapts step-by-step under contrastive subtraction.
+        """
+        if n_samples <= 0:
+            return []
+        if not target_cifs:
+            raise ValueError("target_cifs must contain at least one structure path.")
+        if wt_agg not in {"max", "mean"}:
+            raise ValueError(f"Unsupported wt_agg={wt_agg!r}; expected 'max' or 'mean'.")
+
+        len_a = cdr3a_span.interior_length
+        len_b = cdr3b_span.interior_length
+        if not (min_length <= len_a + 2 <= max_length):
+            raise ValueError(
+                f"CDR3 alpha total length {len_a + 2} must be between "
+                f"{min_length} and {max_length}."
+            )
+        if not (min_length <= len_b + 2 <= max_length):
+            raise ValueError(
+                f"CDR3 beta total length {len_b + 2} must be between {min_length} and {max_length}."
+            )
+
+        import torch
+
+        model, device, _ = self._ensure_loaded()
+        cat_neighbors_nodes = self._model_utils.cat_neighbors_nodes
+
+        if target_weights is None:
+            norm_t_weights = [1.0 / len(target_cifs)] * len(target_cifs)
+        else:
+            if len(target_weights) != len(target_cifs):
+                raise ValueError(
+                    f"target_weights length ({len(target_weights)}) must match "
+                    f"target_cifs length ({len(target_cifs)})."
+                )
+            w_sum = sum(float(w) for w in target_weights)
+            if w_sum <= 0.0:
+                raise ValueError("target_weights must sum to a positive value.")
+            norm_t_weights = [float(w) / w_sum for w in target_weights]
+
+        schedule = _interleaved_cdr3_schedule(len_a, len_b)
+        active_mhc = mhc_cif if (mhc_cif and Path(mhc_cif).is_file()) else None
+
+        # Encode every unique CIF ONCE and run Phase 1 (fixed residues at B=1).
+        unique_cifs: list[str] = []
+        for c in (*target_cifs, *wt_cifs, *((active_mhc,) if active_mhc else ())):
+            if c not in unique_cifs:
+                unique_cifs.append(c)
+
+        twin_states: dict[str, dict[str, Any]] = {
+            c: self._encode_fixed_twin(c, cdr3a_span, cdr3b_span, schedule) for c in unique_cifs
+        }
+
+        prior_a_t = (
+            torch.tensor(prior_lp_a, dtype=torch.float32, device=device)
+            if prior_lp_a is not None
+            else None
+        )
+        prior_b_t = (
+            torch.tensor(prior_lp_b, dtype=torch.float32, device=device)
+            if prior_lp_b is not None
+            else None
+        )
+
+        # Oversample in parallel in capped batches so L4 VRAM stays tiny (<1 GB).
+        if temperature <= 0.0:
+            batch_size = 1
+            max_waves = 1
+        else:
+            batch_size = min(160, max(n_samples * 3, 64))
+            max_waves = 3
+
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed)
+        cys_idx = AA_TO_IDX["C"]
+        s_idx = AA_TO_IDX["S"]
+        t_idx = AA_TO_IDX["T"]
+
+        results: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+
+        with torch.no_grad():
+            for _wave in range(max_waves):
+                if len(results) >= n_samples:
+                    break
+                added_in_wave = 0
+
+                # Allocate mutable decoder buffers per unique CIF at batch size B.
+                # 4D encoder tensors remain at B=1 and are slice-expanded with zero copy.
+                buffers: dict[str, dict[str, Any]] = {}
+                for c, st in twin_states.items():
+                    buffers[c] = {
+                        "h_v_stack": [
+                            hv.repeat(batch_size, 1, 1).clone() for hv in st["h_v_stack_1"]
+                        ],
+                        "h_s": st["h_s_1"].repeat(batch_size, 1, 1).clone(),
+                        "s_seq": st["s_1"].repeat(batch_size, 1).clone(),
+                    }
+
+                chosen_a: list[list[str]] = [[""] * len_a for _ in range(batch_size)]
+                chosen_b: list[list[str]] = [[""] * len_b for _ in range(batch_size)]
+
+                for step_k, (chain, offset) in enumerate(schedule):
+                    # One forward decoder step per unique twin at its mapped residue index.
+                    twin_lps: dict[str, Any] = {}
+                    for c, st in twin_states.items():
+                        buf = buffers[c]
+                        pos = st["design_indices"][step_k]
+                        e_idx_t = st["e_idx_1"][:, pos : pos + 1, :].expand(batch_size, -1, -1)
+                        h_e_t = st["h_e_1"][:, pos : pos + 1, :, :].expand(batch_size, -1, -1, -1)
+                        h_es_t = cat_neighbors_nodes(buf["h_s"], h_e_t, e_idx_t)
+                        h_exv_enc_t = st["h_exv_encoder_fw_1"][:, pos : pos + 1, :, :].expand(
+                            batch_size, -1, -1, -1
+                        )
+                        mask_t = st["mask_1"][:, pos : pos + 1].expand(batch_size, -1)
+                        mask_bw_t = st["mask_bw_1"][:, pos : pos + 1, :, :].expand(
+                            batch_size, -1, -1, -1
+                        )
+                        h_v_stack = buf["h_v_stack"]
+                        for layer_idx, layer in enumerate(model.decoder_layers):
+                            h_esv_dec_t = cat_neighbors_nodes(h_v_stack[layer_idx], h_es_t, e_idx_t)
+                            h_v_t = h_v_stack[layer_idx][:, pos : pos + 1, :]
+                            h_esv_t = mask_bw_t * h_esv_dec_t + h_exv_enc_t
+                            h_v_stack[layer_idx + 1][:, pos : pos + 1, :] = layer(
+                                h_v_t, h_esv_t, mask_V=mask_t
+                            )
+                        h_v_final = h_v_stack[-1][:, pos, :]
+                        logits_21 = model.W_out(h_v_final)
+                        twin_lps[c] = torch.log_softmax(logits_21[:, :NUM_AA], dim=-1)
+
+                    # Contrastive logit combination matching compute_contrastive_logits().
+                    ll_t = torch.zeros((batch_size, NUM_AA), dtype=torch.float32, device=device)
+                    for t_cif, t_w in zip(target_cifs, norm_t_weights, strict=True):
+                        ll_t = ll_t + t_w * twin_lps[t_cif]
+
+                    combined = ll_t.clone()
+                    if wt_cifs:
+                        wt_stack = torch.stack([twin_lps[w_cif] for w_cif in wt_cifs], dim=0)
+                        wt_term = (
+                            wt_stack.max(dim=0).values if wt_agg == "max" else wt_stack.mean(dim=0)
+                        )
+                        if margin_anchored:
+                            combined = combined + lambda_wt * (ll_t - wt_term)
+                        else:
+                            combined = combined - lambda_wt * wt_term
+
+                    if active_mhc is not None:
+                        mhc_lp = twin_lps[active_mhc]
+                        if margin_anchored:
+                            combined = combined + lambda_mhc * (ll_t - mhc_lp)
+                        else:
+                            combined = combined - lambda_mhc * mhc_lp
+
+                    prior_t = prior_a_t if chain == "alpha" else prior_b_t
+                    if prior_t is not None and gamma_repertoire != 0.0:
+                        combined = combined + gamma_repertoire * prior_t[offset].unsqueeze(0)
+
+                    # Hard motif & cysteine masks per sample.
+                    if disallow_internal_cys:
+                        combined[:, cys_idx] = float("-inf")
+
+                    if disallow_nglyc or disallow_homopolymer:
+                        chosen_chain = chosen_a if chain == "alpha" else chosen_b
+                        v_anch = cdr3a_span.v_anchor if chain == "alpha" else cdr3b_span.v_anchor
+                        for b_idx in range(batch_size):
+                            row_seq = chosen_chain[b_idx]
+                            prev_seq = v_anch + "".join(row_seq[:offset])
+                            blocked: list[int] = []
+                            if (
+                                disallow_nglyc
+                                and len(prev_seq) >= 2
+                                and prev_seq[-2] == "N"
+                                and prev_seq[-1] != "P"
+                            ):
+                                blocked.extend((s_idx, t_idx))
+                            if (
+                                disallow_homopolymer
+                                and len(prev_seq) >= 3
+                                and prev_seq[-1] == prev_seq[-2] == prev_seq[-3]
+                                and prev_seq[-1] in AA_TO_IDX
+                            ):
+                                b_aa = AA_TO_IDX[prev_seq[-1]]
+                                if b_aa not in blocked:
+                                    blocked.append(b_aa)
+                            if blocked:
+                                prev_vals = combined[b_idx, blocked].clone()
+                                combined[b_idx, blocked] = float("-inf")
+                                if not torch.isfinite(combined[b_idx]).any():
+                                    combined[b_idx, blocked] = prev_vals
+
+                    if temperature <= 0.0:
+                        aa_idx = torch.argmax(combined, dim=-1)
+                    else:
+                        probs = torch.softmax(combined / temperature, dim=-1)
+                        aa_idx = torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)
+
+                    aa_embed = model.W_s(aa_idx)
+                    for c, st in twin_states.items():
+                        buf = buffers[c]
+                        pos = st["design_indices"][step_k]
+                        buf["s_seq"][:, pos] = aa_idx
+                        buf["h_s"][:, pos, :] = aa_embed
+
+                    aa_indices_cpu = aa_idx.detach().cpu().tolist()
+                    target_store = chosen_a if chain == "alpha" else chosen_b
+                    for b_idx, a_i in enumerate(aa_indices_cpu):
+                        target_store[b_idx][offset] = AA_ALPHABET[int(a_i)]
+
+                # Validate and deduplicate sampled pairs.
+                for b_idx in range(batch_size):
+                    if len(results) >= n_samples:
+                        break
+                    cdr3_a = cdr3a_span.v_anchor + "".join(chosen_a[b_idx]) + cdr3a_span.j_anchor
+                    cdr3_b = cdr3b_span.v_anchor + "".join(chosen_b[b_idx]) + cdr3b_span.j_anchor
+                    pair = (cdr3_a, cdr3_b)
+                    if pair in seen:
+                        continue
+
+                    chk_a = filter_developability_and_tcraft(
+                        cdr3_a,
+                        chain="alpha",
+                        expected_v_anchor=cdr3a_span.v_anchor,
+                        expected_j_anchor=cdr3a_span.j_anchor,
+                        min_length=min_length,
+                        max_length=max_length,
+                        disallow_internal_cys=disallow_internal_cys,
+                        disallow_nglyc=disallow_nglyc,
+                        disallow_homopolymer=disallow_homopolymer,
+                    )
+                    chk_b = filter_developability_and_tcraft(
+                        cdr3_b,
+                        chain="beta",
+                        expected_v_anchor=cdr3b_span.v_anchor,
+                        expected_j_anchor=cdr3b_span.j_anchor,
+                        min_length=min_length,
+                        max_length=max_length,
+                        disallow_internal_cys=disallow_internal_cys,
+                        disallow_nglyc=disallow_nglyc,
+                        disallow_homopolymer=disallow_homopolymer,
+                        max_cdr3b_hydrophobic_frac=max_cdr3b_hydrophobic_frac,
+                        max_cdr3b_gly_pro_frac=max_cdr3b_gly_pro_frac,
+                    )
+                    if not (chk_a.passes_clean and chk_b.passes_clean):
+                        continue
+                    seen.add(pair)
+                    results.append(pair)
+                    added_in_wave += 1
+
+                if added_in_wave == 0:
+                    break
+
+        return results
 
 
 # ---------------------------------------------------------------------------
@@ -1577,7 +2247,12 @@ class VDJNativenessPrior:
     log-likelihood model otherwise (never crashing on minimal environments).
     """
 
-    def __init__(self, use_olga: bool = True) -> None:
+    def __init__(
+        self,
+        use_olga: bool = True,
+        olga_models_dir: str | Path | None = None,
+    ) -> None:
+        self.olga_models_dir = Path(olga_models_dir) if olga_models_dir is not None else None
         self._olga_alpha: Any | None = None
         self._olga_beta: Any | None = None
         self._using_olga = False
@@ -1593,14 +2268,34 @@ class VDJNativenessPrior:
             return
 
         try:
-            params_a = load_model.model_params_file("human_T_alpha")
-            params_b = load_model.model_params_file("human_T_beta")
+            if self.olga_models_dir is not None:
+                models_root = self.olga_models_dir
+            else:
+                import olga  # type: ignore[import-not-found]
+
+                models_root = Path(olga.__file__).resolve().parent / "default_models"
+
+            alpha_dir = models_root / "human_T_alpha"
+            genomic_a = load_model.GenomicDataVJ()
+            genomic_a.load_igor_genomic_data(
+                str(alpha_dir / "model_params.txt"),
+                str(alpha_dir / "V_gene_CDR3_anchors.csv"),
+                str(alpha_dir / "J_gene_CDR3_anchors.csv"),
+            )
             gen_a = load_model.GenerativeModelVJ()
-            gen_a.load_and_process_igor_model(params_a)
+            gen_a.load_and_process_igor_model(str(alpha_dir / "model_marginals.txt"))
+            self._olga_alpha = pgen.GenerationProbabilityVJ(gen_a, genomic_a)
+
+            beta_dir = models_root / "human_T_beta"
+            genomic_b = load_model.GenomicDataVDJ()
+            genomic_b.load_igor_genomic_data(
+                str(beta_dir / "model_params.txt"),
+                str(beta_dir / "V_gene_CDR3_anchors.csv"),
+                str(beta_dir / "J_gene_CDR3_anchors.csv"),
+            )
             gen_b = load_model.GenerativeModelVDJ()
-            gen_b.load_and_process_igor_model(params_b)
-            self._olga_alpha = pgen.GenerationProbabilityVJ(gen_a, load_model.GenomicDataVJ())
-            self._olga_beta = pgen.GenerationProbabilityVDJ(gen_b, load_model.GenomicDataVDJ())
+            gen_b.load_and_process_igor_model(str(beta_dir / "model_marginals.txt"))
+            self._olga_beta = pgen.GenerationProbabilityVDJ(gen_b, genomic_b)
             self._using_olga = True
         except Exception as exc:  # pragma: no cover - depends on external olga data files
             logger.warning("Failed to initialize OLGA models (%s); using fallback prior.", exc)
@@ -1631,6 +2326,31 @@ class VDJNativenessPrior:
         pos_lp = _build_canonical_junction_log_probs(chain, len(cdr3) - 2)
         return sum(pos_lp[i][AA_TO_IDX[aa]] for i, aa in enumerate(cdr3[1:-1]))
 
+    @staticmethod
+    def _eval_olga_chain(
+        model: Any, cdr3: str, v_gene: str | None, j_gene: str | None
+    ) -> float:
+        p = 0.0
+        if v_gene or j_gene:
+            try:
+                p = float(model.compute_aa_CDR3_pgen(cdr3, v_gene, j_gene))
+            except Exception as exc:
+                logger.debug(
+                    "OLGA gene-conditioned Pgen failed for %s (%s/%s): %s; retrying unmasked.",
+                    cdr3,
+                    v_gene,
+                    j_gene,
+                    exc,
+                )
+                p = 0.0
+        if not math.isfinite(p) or p <= 0.0:
+            try:
+                p = float(model.compute_aa_CDR3_pgen(cdr3))
+            except Exception as exc:
+                logger.debug("OLGA unmasked Pgen failed for %s: %s", cdr3, exc)
+                p = 0.0
+        return p
+
     def score_pair_log_pgen(
         self,
         cdr3_alpha: str,
@@ -1642,8 +2362,8 @@ class VDJNativenessPrior:
     ) -> float:
         """Return natural log of paired generation probability ``log(P_gen(a) * P_gen(b))``."""
         if self._using_olga and self._olga_alpha is not None and self._olga_beta is not None:
-            pa = float(self._olga_alpha.compute_aa_CDR3_pgen(cdr3_alpha, v_alpha, j_alpha))
-            pb = float(self._olga_beta.compute_aa_CDR3_pgen(cdr3_beta, v_beta, j_beta))
+            pa = self._eval_olga_chain(self._olga_alpha, cdr3_alpha, v_alpha, j_alpha)
+            pb = self._eval_olga_chain(self._olga_beta, cdr3_beta, v_beta, j_beta)
             return math.log(max(pa, 1e-30)) + math.log(max(pb, 1e-30))
 
         return self._fallback_chain_log_p("alpha", cdr3_alpha) + self._fallback_chain_log_p(
@@ -1662,10 +2382,12 @@ def compute_composite_gen_score(
     hermes_contrast_score: float | None = None,
     vdj_log_pgen: float | None = None,
     dev_warnings_count: int = 0,
+    soft_liability_count: int = 0,
     w_mpnn: float = 1.0,
     w_hermes: float = 0.5,
     w_pgen: float = 0.05,
     dev_warning_penalty: float = 1.5,
+    soft_liability_penalty: float = 0.0,
     pgen_baseline: float = -20.0,
 ) -> float:
     """Compute composite ranking score combining contrastive, physics, prior, and penalties."""
@@ -1677,6 +2399,7 @@ def compute_composite_gen_score(
     if vdj_log_pgen is not None:
         score += w_pgen * (float(vdj_log_pgen) - pgen_baseline)
     score -= dev_warning_penalty * int(dev_warnings_count)
+    score -= soft_liability_penalty * int(soft_liability_count)
     return round(score, 6)
 
 
@@ -1808,11 +2531,14 @@ class ContrastiveDesignConfig:
     target_pool_multipliers: dict[str, float] | None = None
     use_multistate_positive: bool = False
     margin_anchored: bool = True
+    model_type: ModelType = "ligand_mpnn"
+    sampling_mode: SamplingMode = "joint_autoregressive"
     w_mpnn: float = 1.0
     w_hermes: float = 0.5
     w_pgen: float = 0.05
     zero_proxy_weights: bool = True
     dev_warning_penalty: float = 1.5
+    soft_liability_penalty: float = 0.0
     pgen_baseline: float = -20.0
 
 
@@ -1985,65 +2711,99 @@ def run_contrastive_design_pipeline(
             "beta", scaffold.cdr3b_len, scaffold.v_beta, scaffold.j_beta
         )
 
-        contrast_a = compute_contrastive_logits(
-            target_lp_a_list if len(target_lp_a_list) > 1 else target_lp_a_list[0],
-            wt_lp_a_list,
-            mhc_lp_a,
-            prior_lp_a,
-            lambda_wt=cfg.lambda_wt,
-            lambda_mhc=cfg.lambda_mhc,
-            gamma_repertoire=cfg.gamma_repertoire,
-            wt_agg=cfg.wt_agg,
-            target_weights=target_weights if len(target_lp_a_list) > 1 else None,
-            disallow_internal_cys=cfg.disallow_internal_cys,
-            normalize_inputs=False,
-            margin_anchored=cfg.margin_anchored,
-        )
-        contrast_b = compute_contrastive_logits(
-            target_lp_b_list if len(target_lp_b_list) > 1 else target_lp_b_list[0],
-            wt_lp_b_list,
-            mhc_lp_b,
-            prior_lp_b,
-            lambda_wt=cfg.lambda_wt,
-            lambda_mhc=cfg.lambda_mhc,
-            gamma_repertoire=cfg.gamma_repertoire,
-            wt_agg=cfg.wt_agg,
-            target_weights=target_weights if len(target_lp_b_list) > 1 else None,
-            disallow_internal_cys=cfg.disallow_internal_cys,
-            normalize_inputs=False,
-            margin_anchored=cfg.margin_anchored,
-        )
+        joint_fn = getattr(active_if, "sample_joint_contrastive_pairs", None)
+        if cfg.sampling_mode == "joint_autoregressive" and callable(joint_fn):
+            pairs = joint_fn(
+                [p_cif for p_cif, _ in pos_cifs],
+                wt_cifs,
+                mhc_cif if mhc_lp_a is not None else None,
+                span_a,
+                span_b,
+                cfg.n_samples_per_scaffold,
+                target_weights=target_weights if len(pos_cifs) > 1 else None,
+                prior_lp_a=prior_lp_a,
+                prior_lp_b=prior_lp_b,
+                lambda_wt=cfg.lambda_wt,
+                lambda_mhc=cfg.lambda_mhc,
+                gamma_repertoire=cfg.gamma_repertoire,
+                wt_agg=cfg.wt_agg,
+                temperature=cfg.temperature,
+                seed=cfg.seed + scaf_idx * 1009,
+                margin_anchored=cfg.margin_anchored,
+                min_length=reference.cdr3_min_length,
+                max_length=reference.cdr3_max_length,
+                disallow_internal_cys=cfg.disallow_internal_cys,
+                disallow_nglyc=cfg.disallow_nglyc,
+                disallow_homopolymer=cfg.disallow_homopolymer,
+                max_cdr3b_hydrophobic_frac=cfg.max_cdr3b_hydrophobic_frac,
+                max_cdr3b_gly_pro_frac=cfg.max_cdr3b_gly_pro_frac,
+            )
+        else:
+            if cfg.sampling_mode == "joint_autoregressive":
+                logger.debug(
+                    "Scorer %s does not implement sample_joint_contrastive_pairs; "
+                    "falling back to independent sampling.",
+                    active_if.engine_name,
+                )
+            contrast_a = compute_contrastive_logits(
+                target_lp_a_list if len(target_lp_a_list) > 1 else target_lp_a_list[0],
+                wt_lp_a_list,
+                mhc_lp_a,
+                prior_lp_a,
+                lambda_wt=cfg.lambda_wt,
+                lambda_mhc=cfg.lambda_mhc,
+                gamma_repertoire=cfg.gamma_repertoire,
+                wt_agg=cfg.wt_agg,
+                target_weights=target_weights if len(target_lp_a_list) > 1 else None,
+                disallow_internal_cys=cfg.disallow_internal_cys,
+                normalize_inputs=False,
+                margin_anchored=cfg.margin_anchored,
+            )
+            contrast_b = compute_contrastive_logits(
+                target_lp_b_list if len(target_lp_b_list) > 1 else target_lp_b_list[0],
+                wt_lp_b_list,
+                mhc_lp_b,
+                prior_lp_b,
+                lambda_wt=cfg.lambda_wt,
+                lambda_mhc=cfg.lambda_mhc,
+                gamma_repertoire=cfg.gamma_repertoire,
+                wt_agg=cfg.wt_agg,
+                target_weights=target_weights if len(target_lp_b_list) > 1 else None,
+                disallow_internal_cys=cfg.disallow_internal_cys,
+                normalize_inputs=False,
+                margin_anchored=cfg.margin_anchored,
+            )
 
-        alphas = sample_contrastive_cdr3(
-            contrast_a,
-            cfg.n_samples_per_scaffold,
-            v_anchor=span_a.v_anchor,
-            j_anchor=span_a.j_anchor,
-            temperature=cfg.temperature,
-            seed=cfg.seed + scaf_idx * 1009,
-            min_length=reference.cdr3_min_length,
-            max_length=reference.cdr3_max_length,
-            disallow_internal_cys=cfg.disallow_internal_cys,
-            disallow_nglyc=cfg.disallow_nglyc,
-            disallow_homopolymer=cfg.disallow_homopolymer,
-        )
-        betas = sample_contrastive_cdr3(
-            contrast_b,
-            cfg.n_samples_per_scaffold,
-            v_anchor=span_b.v_anchor,
-            j_anchor=span_b.j_anchor,
-            temperature=cfg.temperature,
-            seed=cfg.seed + scaf_idx * 1009 + 503,
-            min_length=reference.cdr3_min_length,
-            max_length=reference.cdr3_max_length,
-            disallow_internal_cys=cfg.disallow_internal_cys,
-            disallow_nglyc=cfg.disallow_nglyc,
-            disallow_homopolymer=cfg.disallow_homopolymer,
-        )
+            alphas = sample_contrastive_cdr3(
+                contrast_a,
+                cfg.n_samples_per_scaffold,
+                v_anchor=span_a.v_anchor,
+                j_anchor=span_a.j_anchor,
+                temperature=cfg.temperature,
+                seed=cfg.seed + scaf_idx * 1009,
+                min_length=reference.cdr3_min_length,
+                max_length=reference.cdr3_max_length,
+                disallow_internal_cys=cfg.disallow_internal_cys,
+                disallow_nglyc=cfg.disallow_nglyc,
+                disallow_homopolymer=cfg.disallow_homopolymer,
+            )
+            betas = sample_contrastive_cdr3(
+                contrast_b,
+                cfg.n_samples_per_scaffold,
+                v_anchor=span_b.v_anchor,
+                j_anchor=span_b.j_anchor,
+                temperature=cfg.temperature,
+                seed=cfg.seed + scaf_idx * 1009 + 503,
+                min_length=reference.cdr3_min_length,
+                max_length=reference.cdr3_max_length,
+                disallow_internal_cys=cfg.disallow_internal_cys,
+                disallow_nglyc=cfg.disallow_nglyc,
+                disallow_homopolymer=cfg.disallow_homopolymer,
+            )
 
-        pairs = _pair_sampled_cdr3s(
-            alphas, betas, contrast_a, contrast_b, cfg.n_samples_per_scaffold
-        )
+            pairs = _pair_sampled_cdr3s(
+                alphas, betas, contrast_a, contrast_b, cfg.n_samples_per_scaffold
+            )
         w_sum = sum(target_weights)
         norm_t_weights = [w / w_sum for w in target_weights]
 
@@ -2162,6 +2922,7 @@ def run_contrastive_design_pipeline(
                 max_cdr3b_gly_pro_frac=cfg.max_cdr3b_gly_pro_frac,
             )
             dev_warnings = chk_a.warnings_count + chk_b.warnings_count
+            soft_liabilities = chk_a.soft_liability_count + chk_b.soft_liability_count
 
             eff_w_hermes = (
                 0.0 if (cfg.zero_proxy_weights and active_phys.is_proxy) else cfg.w_hermes
@@ -2174,10 +2935,12 @@ def run_contrastive_design_pipeline(
                 hermes_contrast_score=hermes_contrast,
                 vdj_log_pgen=vdj_log_pgen,
                 dev_warnings_count=dev_warnings,
+                soft_liability_count=soft_liabilities,
                 w_mpnn=cfg.w_mpnn,
                 w_hermes=eff_w_hermes,
                 w_pgen=eff_w_pgen,
                 dev_warning_penalty=cfg.dev_warning_penalty,
+                soft_liability_penalty=cfg.soft_liability_penalty,
                 pgen_baseline=cfg.pgen_baseline,
             )
 
@@ -2342,19 +3105,25 @@ def run_contrastive_design_pipeline(
 __all__ = [
     "AA_ALPHABET",
     "AA_TO_IDX",
+    "BackboneRemodeler",
     "CDR3ResidueSpan",
     "ContrastiveDesignConfig",
     "ContrastiveDesignResult",
+    "DEAMIDATION_PATTERN",
+    "DEFAULT_MPNN_CHECKPOINTS",
     "DevelopabilityCheck",
     "HOMOPOLYMER_PATTERN",
     "HermesBackend",
+    "ISOMERIZATION_PATTERN",
     "InverseFoldingScorer",
     "LigandMPNNBackend",
     "MockInverseFoldingBackend",
+    "ModelType",
     "NGLYC_PATTERN",
     "NUM_AA",
     "Physics3DScorer",
     "RepertoirePrior",
+    "SamplingMode",
     "VDJNativenessPrior",
     "WtAggMode",
     "compute_composite_gen_score",

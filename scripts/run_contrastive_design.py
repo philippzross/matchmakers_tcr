@@ -135,10 +135,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory holding LigandMPNN checkpoint weights.",
     )
     parser.add_argument(
+        "--model-type",
+        choices=("ligand_mpnn", "soluble_mpnn", "protein_mpnn"),
+        default="ligand_mpnn",
+        help="MPNN model architecture ('ligand_mpnn', 'soluble_mpnn', or 'protein_mpnn').",
+    )
+    parser.add_argument(
         "--checkpoint-name",
         type=str,
-        default="ligandmpnn_v_48_020.pt",
-        help="LigandMPNN checkpoint filename under --weights-dir.",
+        default=None,
+        help=(
+            "MPNN checkpoint filename under --weights-dir "
+            "(default: auto-resolved from --model-type)."
+        ),
+    )
+    parser.add_argument(
+        "--sampling-mode",
+        choices=("independent", "joint_autoregressive"),
+        default="joint_autoregressive",
+        help="CDR3α+β sampling strategy ('joint_autoregressive' or 'independent').",
     )
     parser.add_argument(
         "--ligandmpnn-repo-dir",
@@ -184,10 +199,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow sampling internal cysteines in CDR3 (not recommended for developability).",
     )
     parser.add_argument(
+        "--soft-liability-penalty",
+        type=float,
+        default=0.0,
+        help="Optional composite score penalty per NG/NS/DG soft chemical liability motif.",
+    )
+    parser.add_argument(
         "--max-candidates-per-target",
         type=int,
         default=None,
         help="Optional cap on ranked candidates written per target.",
+    )
+    parser.add_argument(
+        "--max-per-scaffold",
+        type=int,
+        default=5,
+        help="Soft cap on candidates per scaffold during stratified selection (<=0 disables).",
     )
     parser.add_argument(
         "--smoke-test",
@@ -239,7 +266,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         disallow_internal_cys=not args.allow_internal_cys,
         score_all_conformers=args.score_all_conformers,
         max_candidates_per_target=max_per_target,
+        max_per_scaffold=args.max_per_scaffold if args.max_per_scaffold > 0 else None,
         use_multistate_positive=args.use_multistate_positive,
+        model_type=args.model_type,
+        sampling_mode=args.sampling_mode,
+        soft_liability_penalty=args.soft_liability_penalty,
     )
 
     scaffolds = read_records_csv(
@@ -254,6 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if_scorer = LigandMPNNBackend(
             weights_dir=args.weights_dir,
             checkpoint_name=args.checkpoint_name,
+            model_type=args.model_type,
             ligandmpnn_repo_dir=args.ligandmpnn_repo_dir,
             device=args.device,
             seed=args.seed,

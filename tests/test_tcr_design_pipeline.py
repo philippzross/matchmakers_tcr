@@ -5434,3 +5434,486 @@ def test_score_completed_jobs_multisample_aggregation_and_geom_selection(
     assert ev_px[0].protenix_iptm == pytest.approx(0.86)
     assert ev_px[0].target_cdr3_pep_ipae == pytest.approx(3.4)
 
+
+# ---------------------------------------------------------------------------
+# Step 7: OLGA 1.3.0 repair, SolubleMPNN, joint autoregressive, soft liabilities
+# ---------------------------------------------------------------------------
+
+
+def test_vdj_nativeness_prior_olga_130_api_and_unmasked_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines.contrastive_design import VDJNativenessPrior
+
+    models_root = tmp_path / "default_models"
+    for chain_dir_name in ("human_T_alpha", "human_T_beta"):
+        cdir = models_root / chain_dir_name
+        cdir.mkdir(parents=True)
+        for fname in (
+            "model_params.txt",
+            "model_marginals.txt",
+            "V_gene_CDR3_anchors.csv",
+            "J_gene_CDR3_anchors.csv",
+        ):
+            (cdir / fname).write_text("stub\n", encoding="utf-8")
+
+    loaded_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    class _FakeGenomicDataVJ:
+        def load_igor_genomic_data(self, params: str, v_anc: str, j_anc: str) -> None:
+            loaded_calls.append(("GenomicDataVJ", (params, v_anc, j_anc)))
+
+    class _FakeGenomicDataVDJ:
+        def load_igor_genomic_data(self, params: str, v_anc: str, j_anc: str) -> None:
+            loaded_calls.append(("GenomicDataVDJ", (params, v_anc, j_anc)))
+
+    class _FakeGenerativeModelVJ:
+        def load_and_process_igor_model(self, marginals: str) -> None:
+            loaded_calls.append(("GenerativeModelVJ", (marginals,)))
+
+    class _FakeGenerativeModelVDJ:
+        def load_and_process_igor_model(self, marginals: str) -> None:
+            loaded_calls.append(("GenerativeModelVDJ", (marginals,)))
+
+    pgen_calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeProbModel:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def compute_aa_CDR3_pgen(
+            self, cdr3: str, v_gene: str | None = None, j_gene: str | None = None
+        ) -> float:
+            pgen_calls.append((self._tag, (cdr3, v_gene, j_gene)))
+            if self._tag == "VJ" and v_gene == "UNKNOWN_TRAV":
+                return 0.0  # simulate missing alias -> should trigger unmasked fallback
+            if self._tag == "VDJ" and v_gene == "ERR_TRBV":
+                raise KeyError("allele alias missing")
+            if v_gene is None and j_gene is None:
+                return 1e-7
+            return 1e-5
+
+    fake_olga = types.ModuleType("olga")
+    fake_olga.__file__ = str(tmp_path / "__init__.py")
+    fake_load = types.ModuleType("olga.load_model")
+    fake_load.GenomicDataVJ = _FakeGenomicDataVJ  # type: ignore[attr-defined]
+    fake_load.GenomicDataVDJ = _FakeGenomicDataVDJ  # type: ignore[attr-defined]
+    fake_load.GenerativeModelVJ = _FakeGenerativeModelVJ  # type: ignore[attr-defined]
+    fake_load.GenerativeModelVDJ = _FakeGenerativeModelVDJ  # type: ignore[attr-defined]
+    fake_pgen = types.ModuleType("olga.generation_probability")
+    fake_pgen.GenerationProbabilityVJ = lambda gen, genomic: _FakeProbModel("VJ")  # type: ignore[attr-defined]
+    fake_pgen.GenerationProbabilityVDJ = lambda gen, genomic: _FakeProbModel("VDJ")  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "olga", fake_olga)
+    monkeypatch.setitem(sys.modules, "olga.load_model", fake_load)
+    monkeypatch.setitem(sys.modules, "olga.generation_probability", fake_pgen)
+
+    # 1. Explicit olga_models_dir loads all 4 IGoR files per chain.
+    prior = VDJNativenessPrior(use_olga=True, olga_models_dir=models_root)
+    assert prior.is_fallback is False
+    assert prior.name == "olga"
+
+    alpha_dir = models_root / "human_T_alpha"
+    beta_dir = models_root / "human_T_beta"
+    assert loaded_calls == [
+        (
+            "GenomicDataVJ",
+            (
+                str(alpha_dir / "model_params.txt"),
+                str(alpha_dir / "V_gene_CDR3_anchors.csv"),
+                str(alpha_dir / "J_gene_CDR3_anchors.csv"),
+            ),
+        ),
+        ("GenerativeModelVJ", (str(alpha_dir / "model_marginals.txt"),)),
+        (
+            "GenomicDataVDJ",
+            (
+                str(beta_dir / "model_params.txt"),
+                str(beta_dir / "V_gene_CDR3_anchors.csv"),
+                str(beta_dir / "J_gene_CDR3_anchors.csv"),
+            ),
+        ),
+        ("GenerativeModelVDJ", (str(beta_dir / "model_marginals.txt"),)),
+    ]
+
+    # 2. Gene-conditioned success path.
+    lp_cond = prior.score_pair_log_pgen(
+        "CAVRDSNYQLIW", "CASSLGQAYEQYF", "TRAV1-2", "TRAJ33", "TRBV6-5", "TRBJ2-7"
+    )
+    assert math.isfinite(lp_cond)
+    assert lp_cond == pytest.approx(2.0 * math.log(1e-5))
+
+    # 3. Zero-prob & exception fallback cleanly to unmasked compute_aa_CDR3_pgen(cdr3).
+    pgen_calls.clear()
+    lp_fb = prior.score_pair_log_pgen(
+        "CAVRDSNYQLIW", "CASSLGQAYEQYF", "UNKNOWN_TRAV", "TRAJ33", "ERR_TRBV", "TRBJ2-7"
+    )
+    assert math.isfinite(lp_fb)
+    assert lp_fb == pytest.approx(2.0 * math.log(1e-7))
+    assert pgen_calls == [
+        ("VJ", ("CAVRDSNYQLIW", "UNKNOWN_TRAV", "TRAJ33")),
+        ("VJ", ("CAVRDSNYQLIW", None, None)),
+        ("VDJ", ("CASSLGQAYEQYF", "ERR_TRBV", "TRBJ2-7")),
+        ("VDJ", ("CASSLGQAYEQYF", None, None)),
+    ]
+
+    # 4. Default models_root resolves from Path(olga.__file__).parent / "default_models".
+    loaded_calls.clear()
+    prior_default = VDJNativenessPrior(use_olga=True)
+    assert prior_default.is_fallback is False
+    assert len(loaded_calls) == 4
+
+
+def test_joint_autoregressive_sampling_coupled_anchors_and_determinism(tmp_path: Path) -> None:
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        ContrastiveDesignConfig,
+        HermesBackend,
+        MockInverseFoldingBackend,
+        VDJNativenessPrior,
+        run_contrastive_design_pipeline,
+    )
+
+    manifest = load_design_manifest()
+    scaffolds = [
+        ScaffoldRecord(
+            scaffold_id="YLS_MD0_JOINT",
+            target_id="YLS",
+            positive_conformer_id="YLS_MD0",
+            pdb_id="1AO7",
+            v_alpha="TRAV1-2",
+            j_alpha="TRAJ33",  # W-anchor!
+            v_beta="TRBV6-5",
+            j_beta="TRBJ2-7",
+            template_cdr3_alpha="CAVRDSNYQLIW",
+            template_cdr3_beta="CASSLGQAYEQYF",
+            cdr3a_len=12,
+            cdr3b_len=13,
+            crossing_angle_deg=66.0,
+            incident_angle_deg=12.0,
+            canonical_polarity=True,
+            germline_pep_clashes=0,
+            germline_pep_contacts=10,
+            germline_score=3.0,
+            docked_target_cif="nonexistent_yls_joint_target.cif",
+            docked_wt_cifs_json=json.dumps(
+                {
+                    c.conformer_id: f"{c.conformer_id}.cif"
+                    for c in manifest.targets["YLS"].negative_eval_conformers
+                }
+            ),
+            docked_mhc_only_cif="nonexistent_yls_joint_mhc.cif",
+        )
+    ]
+
+    cfg_joint = ContrastiveDesignConfig(
+        sampling_mode="joint_autoregressive",
+        n_samples_per_scaffold=6,
+        temperature=0.6,
+        seed=123,
+    )
+    cfg_indep = ContrastiveDesignConfig(
+        sampling_mode="independent",
+        n_samples_per_scaffold=6,
+        temperature=0.6,
+        seed=123,
+    )
+
+    r1 = run_contrastive_design_pipeline(
+        manifest,
+        scaffolds,
+        tmp_path / "joint_1",
+        config=cfg_joint,
+        targets=["YLS"],
+        if_scorer=MockInverseFoldingBackend(seed=123),
+        physics_scorer=HermesBackend(use_hermes=False),
+        repertoire_prior=VDJNativenessPrior(use_olga=False),
+    )
+    r2 = run_contrastive_design_pipeline(
+        manifest,
+        scaffolds,
+        tmp_path / "joint_2",
+        config=cfg_joint,
+        targets=["YLS"],
+        if_scorer=MockInverseFoldingBackend(seed=123),
+        physics_scorer=HermesBackend(use_hermes=False),
+        repertoire_prior=VDJNativenessPrior(use_olga=False),
+    )
+    r_indep = run_contrastive_design_pipeline(
+        manifest,
+        scaffolds,
+        tmp_path / "indep",
+        config=cfg_indep,
+        targets=["YLS"],
+        if_scorer=MockInverseFoldingBackend(seed=123),
+        physics_scorer=HermesBackend(use_hermes=False),
+        repertoire_prior=VDJNativenessPrior(use_olga=False),
+    )
+
+    pairs_1 = [(c.CDR3_alpha, c.CDR3_beta) for c in r1.candidates]
+    pairs_2 = [(c.CDR3_alpha, c.CDR3_beta) for c in r2.candidates]
+    pairs_indep = [(c.CDR3_alpha, c.CDR3_beta) for c in r_indep.candidates]
+
+    assert len(pairs_1) == 6
+    assert pairs_1 == pairs_2
+    assert pairs_1 != pairs_indep
+    for c in r1.candidates:
+        assert c.CDR3_alpha.startswith("C") and c.CDR3_alpha.endswith("W")
+        assert c.CDR3_beta.startswith("C") and c.CDR3_beta.endswith("F")
+        assert c.dev_warnings_count == 0
+        assert "C" not in c.CDR3_alpha[1:-1]
+        assert "C" not in c.CDR3_beta[1:-1]
+
+    # Custom scorer without sample_joint_contrastive_pairs falls back cleanly to independent mode.
+    from matchmakers_tcr.pipelines import contrastive_design as cd_mod
+    from matchmakers_tcr.pipelines.contrastive_design import CDR3ResidueSpan
+
+    stub_target = tmp_path / "stub_target.cif"
+    stub_mhc = tmp_path / "stub_mhc.cif"
+    stub_wt = tmp_path / "stub_wt.cif"
+    stub_target.write_text("data_stub\n", encoding="utf-8")
+    stub_mhc.write_text("data_stub\n", encoding="utf-8")
+    stub_wt.write_text("data_stub\n", encoding="utf-8")
+    scaffolds_real = [
+        ScaffoldRecord(
+            scaffold_id="YLS_MD0_JOINT",
+            target_id="YLS",
+            positive_conformer_id="YLS_MD0",
+            pdb_id="1AO7",
+            v_alpha="TRAV1-2",
+            j_alpha="TRAJ33",
+            v_beta="TRBV6-5",
+            j_beta="TRBJ2-7",
+            template_cdr3_alpha="CAVRDSNYQLIW",
+            template_cdr3_beta="CASSLGQAYEQYF",
+            cdr3a_len=12,
+            cdr3b_len=13,
+            crossing_angle_deg=66.0,
+            incident_angle_deg=12.0,
+            canonical_polarity=True,
+            germline_pep_clashes=0,
+            germline_pep_contacts=10,
+            germline_score=3.0,
+            docked_target_cif=str(stub_target),
+            docked_wt_cifs_json=json.dumps({"YLS_WT_S0": str(stub_wt)}),
+            docked_mhc_only_cif=str(stub_mhc),
+        )
+    ]
+    orig_get_spans = cd_mod.get_cdr3_spans_for_scaffold
+    cd_mod.get_cdr3_spans_for_scaffold = lambda *a, **kw: (  # type: ignore[assignment]
+        CDR3ResidueSpan("D", 1, 11, "C", "W", "CAVRDSNYQLIW"),
+        CDR3ResidueSpan("E", 1, 12, "C", "F", "CASSLGQAYEQYF"),
+    )
+    try:
+
+        class _MinimalScorer:
+            def __init__(self) -> None:
+                self._inner = MockInverseFoldingBackend(seed=123)
+
+            @property
+            def engine_name(self) -> str:
+                return "minimal_custom"
+
+            def score_cdr3_position_log_probs(
+                self, cif_path: str, a_span: Any, b_span: Any
+            ) -> tuple[list[list[float]], list[list[float]]]:
+                return self._inner.score_cdr3_position_log_probs(cif_path, a_span, b_span)
+
+            def score_sequence_log_likelihood(
+                self, cif_path: str, ca: str, cb: str, a_span: Any, b_span: Any
+            ) -> float:
+                return self._inner.score_sequence_log_likelihood(cif_path, ca, cb, a_span, b_span)
+
+        r_indep_real = run_contrastive_design_pipeline(
+            manifest,
+            scaffolds_real,
+            tmp_path / "indep_real",
+            config=cfg_indep,
+            targets=["YLS"],
+            if_scorer=MockInverseFoldingBackend(seed=123),
+            physics_scorer=HermesBackend(use_hermes=False),
+            repertoire_prior=VDJNativenessPrior(use_olga=False),
+        )
+        r_fallback = run_contrastive_design_pipeline(
+            manifest,
+            scaffolds_real,
+            tmp_path / "fallback",
+            config=cfg_joint,
+            targets=["YLS"],
+            if_scorer=_MinimalScorer(),
+            physics_scorer=HermesBackend(use_hermes=False),
+            repertoire_prior=VDJNativenessPrior(use_olga=False),
+        )
+        assert [(c.CDR3_alpha, c.CDR3_beta) for c in r_fallback.candidates] == [
+            (c.CDR3_alpha, c.CDR3_beta) for c in r_indep_real.candidates
+        ]
+    finally:
+        cd_mod.get_cdr3_spans_for_scaffold = orig_get_spans
+
+
+def test_mpnn_model_type_checkpoint_resolution_and_engine_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        DEFAULT_MPNN_CHECKPOINTS,
+        BackboneRemodeler,
+        LigandMPNNBackend,
+    )
+
+    assert DEFAULT_MPNN_CHECKPOINTS == {
+        "ligand_mpnn": "ligandmpnn_v_32_020_25.pt",
+        "soluble_mpnn": "solublempnn_v_48_020.pt",
+        "protein_mpnn": "proteinmpnn_v_48_020.pt",
+    }
+
+    expected = {
+        "ligand_mpnn": ("ligandmpnn_v_32_020_25.pt", "ligandmpnn", 25, True),
+        "soluble_mpnn": ("solublempnn_v_48_020.pt", "solublempnn", 1, False),
+        "protein_mpnn": ("proteinmpnn_v_48_020.pt", "proteinmpnn", 1, False),
+    }
+
+    class _DummyModel:
+        def load_state_dict(self, state: Any) -> None:
+            pass
+
+        def to(self, device: Any) -> _DummyModel:
+            return self
+
+        def eval(self) -> _DummyModel:
+            return self
+
+    for model_type, (ckpt_name, eng_name, exp_ctx, exp_sc) in expected.items():
+        backend = LigandMPNNBackend(weights_dir=tmp_path, model_type=model_type)
+        assert backend.checkpoint_name == ckpt_name
+        assert backend.engine_name == eng_name
+
+        (tmp_path / ckpt_name).write_bytes(b"stub")
+        captured_kwargs: dict[str, Any] = {}
+
+        def _make_model(
+            _captured: dict[str, Any] = captured_kwargs, **kwargs: Any
+        ) -> _DummyModel:
+            _captured.update(kwargs)
+            return _DummyModel()
+
+        fake_torch = types.ModuleType("torch")
+        fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+        fake_torch.device = lambda s: s  # type: ignore[attr-defined]
+        fake_torch.load = lambda *a, _mt=model_type, **kw: {  # type: ignore[attr-defined]
+            "num_edges": 32 if _mt == "ligand_mpnn" else 48,
+            "atom_context_num": 25,
+            "model_state_dict": {},
+        }
+        fake_mu = types.ModuleType("model_utils")
+        fake_mu.ProteinMPNN = _make_model  # type: ignore[attr-defined]
+        fake_du = types.ModuleType("data_utils")
+
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+        monkeypatch.setitem(sys.modules, "model_utils", fake_mu)
+        monkeypatch.setitem(sys.modules, "data_utils", fake_du)
+
+        backend._ensure_loaded()
+        assert captured_kwargs["model_type"] == model_type
+        assert captured_kwargs["atom_context_num"] == exp_ctx
+        assert captured_kwargs["ligand_mpnn_use_side_chain_context"] is exp_sc
+
+    with pytest.raises(ValueError, match="Unsupported model_type"):
+        LigandMPNNBackend(model_type="unknown_mpnn")
+
+    # BackboneRemodeler runtime-checkable protocol check
+    class _StubRemodeler:
+        def remodel_cdr3_backbones(
+            self, scaffold: ScaffoldRecord, target_lengths: Any
+        ) -> list[ScaffoldRecord]:
+            return [scaffold]
+
+    assert isinstance(_StubRemodeler(), BackboneRemodeler)
+
+
+def test_soft_chemical_degradation_tracking_and_optional_penalty() -> None:
+    from matchmakers_tcr.pipelines.contrastive_design import (
+        DEAMIDATION_PATTERN,
+        ISOMERIZATION_PATTERN,
+        compute_composite_gen_score,
+        filter_developability_and_tcraft,
+    )
+
+    assert DEAMIDATION_PATTERN.pattern == r"N[GS]"
+    assert ISOMERIZATION_PATTERN.pattern == r"DG"
+
+    # NG, NS, and DG are tracked as soft liabilities with zero hard warnings.
+    chk = filter_developability_and_tcraft(
+        "CAVRNGNSDGKLF", expected_v_anchor="C", expected_j_anchor="F"
+    )
+    assert chk.is_valid_tcraft is True
+    assert chk.warnings_count == 0
+    assert chk.passes_clean is True
+    assert chk.soft_liability_motifs == (
+        "DEAMIDATION_NG",
+        "DEAMIDATION_NS",
+        "ISOMERIZATION_DG",
+    )
+    assert chk.soft_liability_count == 3
+
+    clean = filter_developability_and_tcraft(
+        "CAVRDSNYQLIW", expected_v_anchor="C", expected_j_anchor="W"
+    )
+    assert clean.warnings_count == 0
+    assert clean.soft_liability_count == 0
+    assert clean.soft_liability_motifs == ()
+
+    # Default soft_liability_penalty=0.0 leaves TCRAFT cell-surface score unchanged.
+    s_default = compute_composite_gen_score(mpnn_contrast_score=2.0, soft_liability_count=3)
+    s_zero = compute_composite_gen_score(
+        mpnn_contrast_score=2.0, soft_liability_count=3, soft_liability_penalty=0.0
+    )
+    s_penalized = compute_composite_gen_score(
+        mpnn_contrast_score=2.0, soft_liability_count=3, soft_liability_penalty=0.25
+    )
+    assert s_default == pytest.approx(2.0)
+    assert s_zero == pytest.approx(2.0)
+    assert s_penalized == pytest.approx(1.25)
+
+
+def test_run_contrastive_design_cli_step7_flags() -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_contrastive_design.py"
+    spec = importlib.util.spec_from_file_location("run_contrastive_design_cli", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    parser = mod.build_parser()
+    defaults = parser.parse_args(["--scaffolds-csv", "s.csv", "--out-dir", "o"])
+    assert defaults.checkpoint_name is None
+    assert defaults.model_type == "ligand_mpnn"
+    assert defaults.sampling_mode == "joint_autoregressive"
+    assert defaults.soft_liability_penalty == 0.0
+    assert defaults.max_per_scaffold == 5
+
+    custom = parser.parse_args(
+        [
+            "--scaffolds-csv",
+            "s.csv",
+            "--out-dir",
+            "o",
+            "--model-type",
+            "soluble_mpnn",
+            "--sampling-mode",
+            "independent",
+            "--soft-liability-penalty",
+            "0.4",
+            "--max-per-scaffold",
+            "3",
+        ]
+    )
+    assert custom.model_type == "soluble_mpnn"
+    assert custom.sampling_mode == "independent"
+    assert custom.soft_liability_penalty == pytest.approx(0.4)
+    assert custom.max_per_scaffold == 3
