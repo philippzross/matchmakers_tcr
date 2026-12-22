@@ -6133,7 +6133,8 @@ def test_custom_target_end_to_end_200_designs(tmp_path: Path) -> None:
         out_dir=design_dir,
         config=ContrastiveDesignConfig(
             sampling_mode="joint_autoregressive",
-            n_samples_per_scaffold=100,
+            n_samples_per_scaffold=120,
+            temperature=0.5,
             max_per_scaffold=None,
             seed=123,
             score_all_conformers=False,
@@ -6511,4 +6512,22 @@ def test_init_target_manifest_validation_and_cli_defaults(tmp_path: Path) -> Non
                 str(tmp_path / "bad2.json"),
             ]
         )
+
+    default_manifest = tmp_path / "default_5.json"
+    rc_def = init_mod.main(
+        [
+            "--target-id",
+            "MY_TARGET",
+            "--target-cifs",
+            str(c1),
+            "--out",
+            str(default_manifest),
+        ]
+    )
+    assert rc_def == 0
+    loaded_def = load_design_manifest(default_manifest)
+    assert loaded_def.team_slug == "my-target"
+    assert loaded_def.budget_guardrails.target_submission_count_per_epitope == 5
+    assert loaded_def.budget_guardrails.guaranteed_tested_per_epitope == 5
+
 

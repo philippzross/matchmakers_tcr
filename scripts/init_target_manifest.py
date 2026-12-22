@@ -12,8 +12,7 @@ Example:
       --target-id NYESO \\
       --target-cifs path/to/state1.cif path/to/state2.cif \\
       --negative-cifs path/to/wt1.cif \\
-      --weights 0.6 0.4 \\
-      --team-slug my-team \\
+      --num-designs 5 \\
       --out configs/nyeso_manifest.json
 """
 
@@ -57,6 +56,11 @@ STANDARD_UNRELATED_DECOYS: list[dict[str, str]] = [
     },
 ]
 _TEAM_SLUG_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+def _slugify_id(raw: str) -> str:
+    slug = re.sub(r"[^a-z0-9-]+", "-", raw.strip().lower()).strip("-")
+    return slug or "tcr-design"
 
 
 def _normalize_weights(n: int, raw_weights: Sequence[float] | None) -> list[float]:
@@ -169,14 +173,16 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Chain ID for peptide chain (default: {CHAIN_PEPTIDE}).",
     )
     parser.add_argument(
+        "--project-id",
         "--team-slug",
-        default="custom-team",
-        help="Team/submission prefix matching ^[a-z0-9-]+$ (default: custom-team).",
+        dest="team_slug",
+        default=None,
+        help="Output ID prefix matching ^[a-z0-9-]+$ (default: derived from --target-id).",
     )
     parser.add_argument(
         "--team-display-name",
         default=None,
-        help="Human-readable team display name (default: derived from --team-slug).",
+        help="Human-readable project/display name (default: derived from --project-id).",
     )
     parser.add_argument(
         "--epitope-number",
@@ -191,16 +197,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target generation multiplier (default: 1.0).",
     )
     parser.add_argument(
+        "--num-designs",
         "--target-count",
+        dest="target_count",
         type=int,
-        default=200,
-        help="Target submission design count per epitope (default: 200).",
+        default=5,
+        help="Number of ranked TCR designs to output per target (default: 5).",
     )
     parser.add_argument(
         "--guaranteed-count",
         type=int,
-        default=100,
-        help="Guaranteed tested design count per epitope (default: 100).",
+        default=None,
+        help="Top-N priority tier count for basin balancing (default: matches --num-designs).",
     )
     parser.add_argument(
         "--local-cache-dir",
@@ -224,9 +232,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not target_id:
         parser.error("--target-id must be non-empty.")
 
-    team_slug = args.team_slug.strip()
+    if args.target_count < 1:
+        parser.error("--num-designs / --target-count must be >= 1.")
+    guaranteed_count = (
+        int(args.target_count)
+        if args.guaranteed_count is None
+        else min(int(args.guaranteed_count), int(args.target_count))
+    )
+    if guaranteed_count < 1:
+        parser.error("--guaranteed-count must be >= 1.")
+
+    team_slug = args.team_slug.strip() if args.team_slug is not None else _slugify_id(target_id)
     if not _TEAM_SLUG_RE.match(team_slug):
-        parser.error(f"--team-slug {team_slug!r} must match ^[a-z0-9-]+$.")
+        parser.error(f"--project-id / --team-slug {team_slug!r} must match ^[a-z0-9-]+$.")
 
     team_display_name = (
         args.team_display_name.strip()
@@ -397,7 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "budget_guardrails": {
             "modal_smoke_max_candidates_per_target": 30,
             "target_submission_count_per_epitope": int(args.target_count),
-            "guaranteed_tested_per_epitope": int(args.guaranteed_count),
+            "guaranteed_tested_per_epitope": guaranteed_count,
         },
     }
 

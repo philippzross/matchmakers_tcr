@@ -1,8 +1,8 @@
 # Custom Target Workflow Guide (Plug-and-Play v2 Pipeline)
 
-This guide walks through taking any custom target peptide–MHC (pMHC) structure(s) — plus optional wild-type (WT) / self-peptide negative-control structure(s) — and producing **200 ranked, target-specific, TCRAFT-assembled TCR designs** using the v2 Contrastive Atlas-Guided TCR Design pipeline.
+This guide walks through taking any custom target peptide–MHC (pMHC) structure(s) — plus optional wild-type (WT) / self-peptide negative-control structure(s) — and producing **ranked, target-specific, TCRAFT-assembled TCR designs** (default: `5`, configurable via `--num-designs`) using the v2 Contrastive Atlas-Guided TCR Design pipeline.
 
-All commands are run from the repository root. Replace placeholder names (`NYESO`, `my-team`, paths under `data/custom_targets/` or `experiments/nyeso/`) with your own target identifiers.
+All commands are run from the repository root. Replace placeholder names (`NYESO`, paths under `data/custom_targets/` or `experiments/nyeso/`) with your own target identifiers.
 
 > **Important:** Every score produced by this pipeline (`LL`, `iPAE`, `ipTM`, `delta_decoy_ipae`, `delta_decoy_pair_iptm`, and empirical HLA-A\*02:01 structural priors) is a **predicted binding and specificity proxy**, not an empirical affinity measurement. Experimental SPR/BLI/flow-cytometry validation is required before any therapeutic or functional claim.
 
@@ -15,7 +15,7 @@ flowchart LR
     A["Step 0\nTarget Manifest\n(init_target_manifest.py)"] --> B["Stage 1\nGermline Dock Atlas\n(build_dock_atlas.py\n+ optional OpenMM relax)"]
     B --> C["Stage 2\nContrastive CDR3α+β\nInverse Folding\n(LigandMPNN / SolubleMPNN\n+ OLGA P_gen)"]
     C --> D["Stage 3\nStaged Co-Folding\n(Boltz-2 X-ray/MD, Decoys,\n7× Templates, Protenix-MSA)"]
-    D --> E["Stage 4\nMulti-Engine Consensus\nRanking & Validation\n(200 TCRAFT Designs)"]
+    D --> E["Stage 4\nMulti-Engine Consensus\nRanking & Validation\n(N Ranked TCRAFT Designs)"]
 ```
 
 ---
@@ -62,7 +62,7 @@ Optional extras:
 
 ## Step 0 — Initialize a Custom Target Manifest
 
-`scripts/init_target_manifest.py` parses your local pMHC structures (via `read_structure`), validates peptide consistency across conformers, and emits a self-contained JSON manifest.
+`scripts/init_target_manifest.py` parses your local pMHC structures (via `read_structure`), validates peptide consistency across conformers, and emits a self-contained JSON manifest. Choose how many final ranked TCRs to output with `--num-designs` (default: `5`).
 
 ```bash
 python3 scripts/init_target_manifest.py \
@@ -71,12 +71,7 @@ python3 scripts/init_target_manifest.py \
   --negative-cifs data/custom_targets/nyeso_wt1.cif \
   --weights 0.6 0.4 \
   --hla-allele "HLA-A*02:01" \
-  --team-slug my-team \
-  --team-display-name "My Team" \
-  --epitope-number 1 \
-  --generation-multiplier 1.0 \
-  --target-count 200 \
-  --guaranteed-count 100 \
+  --num-designs 5 \
   --out configs/nyeso_manifest.json
 ```
 
