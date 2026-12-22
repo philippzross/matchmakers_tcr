@@ -77,7 +77,7 @@ matchmakers-tcr validate submissions/myteam.csv --team myteam
 
 ---
 
-## MATCHMAKERS Competition Context & Campaign Reports
+## MATCHMAKERS Competition Context
 
 ### Competition Targets (`configs/tcr_design_manifest.json`)
 
@@ -94,12 +94,6 @@ matchmakers-tcr validate submissions/myteam.csv --team myteam
    - `Alpha Sequence = TRAV[:-1] + CDR3_alpha + TRAJ[1:] + TRAC`
    - `Beta Sequence  = TRBV[:-1] + CDR3_beta  + TRBJ[1:] + TRBC`
 4. **Submission format:** Exact 11 columns (`Sample_id`, `V_alpha`, `V_beta`, `CDR3_alpha`, `CDR3_beta`, `J_alpha`, `J_beta`, `Alpha Sequence`, `Beta Sequence`, `Epitope`, `Rank`), `Sample_id = <team>_<epitope_number>_<rank>`, consecutive ranks `1..200` per epitope.
-
-### Campaign Documentation & Post-Mortem
-
-- **Full Campaign Report & Triple-Engine Analysis:** [results/20261221-full-scale/REPORT.md](results/20261221-full-scale/REPORT.md)
-- **Post-Mortem Code & Project Review (basis for v2 upgrades):** [results/20261221-full-scale/CODE_AND_PROJECT_REVIEW.md](results/20261221-full-scale/CODE_AND_PROJECT_REVIEW.md)
-- **Prior pMHC Ensemble & Specificity Studies:** `results/20261212-*` through `results/20261220-tcr-smoke-v1/`
 
 ---
 
