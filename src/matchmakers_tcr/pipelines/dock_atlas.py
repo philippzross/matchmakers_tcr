@@ -21,7 +21,7 @@ import subprocess
 import tempfile
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,6 +37,7 @@ from matchmakers_tcr.pipelines.schemas import (
     GeometryGates,
     ScaffoldRecord,
     TargetDesignSpec,
+    read_records_csv,
     write_records_csv,
 )
 from matchmakers_tcr.reference import (
@@ -874,22 +875,38 @@ def extract_tcr_cdr3_and_genes(
         if idx >= 0:
             cdr3_start = idx
             cdr3_end = idx + len(cdr3) - 1
-            v_id = 1.0
-            j_id = 1.0
-            v_end_pos = cdr3_start
-            j_end_pos = min(len(seq) - 1, cdr3_end + len(j_map[j_gene]) - 1)
-            return {
-                "v_gene": v_gene,
-                "j_gene": j_gene,
-                "cdr3": cdr3,
-                "cdr3_start_idx": cdr3_start,
-                "cdr3_end_idx": cdr3_end,
-                "v_domain_end_idx": j_end_pos,
-                "v_end_idx": v_end_pos,
-                "v_identity": v_id,
-                "j_identity": j_id,
-                "anchor_ok": True,
-            }
+            v_seq = v_map[v_gene]
+            j_seq = j_map[j_gene]
+            v_prefix = seq[: cdr3_start + 1]
+            v_overlap = min(len(v_prefix), len(v_seq))
+            min_v_overlap = min(len(v_seq), max(32, int(0.60 * len(v_seq))))
+            if v_overlap >= min_v_overlap:
+                v_matches = sum(1 for k in range(1, v_overlap + 1) if v_prefix[-k] == v_seq[-k])
+                v_id = v_matches / v_overlap
+            else:
+                v_id = 0.0
+            j_suffix = seq[cdr3_end:]
+            j_overlap = min(len(j_suffix), len(j_seq))
+            if j_overlap >= min(6, len(j_seq)):
+                j_matches = sum(1 for k in range(j_overlap) if j_suffix[k] == j_seq[k])
+                j_id = j_matches / j_overlap
+            else:
+                j_id = 0.0
+            if v_id >= min_v_identity and j_id >= min_j_identity:
+                v_end_pos = cdr3_start
+                j_end_pos = min(len(seq) - 1, cdr3_end + len(j_seq) - 1)
+                return {
+                    "v_gene": v_gene,
+                    "j_gene": j_gene,
+                    "cdr3": cdr3,
+                    "cdr3_start_idx": cdr3_start,
+                    "cdr3_end_idx": cdr3_end,
+                    "v_domain_end_idx": j_end_pos,
+                    "v_end_idx": v_end_pos,
+                    "v_identity": round(v_id, 4),
+                    "j_identity": round(j_id, 4),
+                    "anchor_ok": True,
+                }
 
     # Sequence-based identification against TCRAFT V gene bank.
     if v_gene is not None:
@@ -967,6 +984,107 @@ def extract_tcr_cdr3_and_genes(
         "j_identity": round(j_id, 4),
         "anchor_ok": True,
     }
+
+
+def thread_tcr_to_wildtype_germline(
+    residues: Sequence[ResidueData],
+    chain: Literal["alpha", "beta"],
+    v_gene: str,
+    j_gene: str,
+    cdr3_span: tuple[int, int],
+    ref: CompetitionReference | None = None,
+) -> tuple[list[ResidueData], int]:
+    """Thread non-CDR3 V/J crystal residues onto exact TCRAFT wild-type germline amino acids.
+
+    Right-aligns V-region positions ``0..cdr3_start_idx`` against the reference V gene
+    (ending at the conserved ``C`` anchor) and left-aligns J-region positions
+    ``cdr3_end_idx..len(residues)-1`` against the reference J gene (starting at the
+    conserved ``F``/``W`` anchor). CDR3 interior residues ``(cdr3_start_idx+1)..(cdr3_end_idx-1)``
+    are left untouched.
+
+    At mutated non-CDR3 positions, ``resname`` (on both residue and atoms) is updated
+    to the wild-type 3-letter code and incompatible side-chain atoms are pruned, keeping
+    only ``{N, CA, C, O}`` for wild-type ``GLY`` or ``{N, CA, C, O, CB}`` for all other
+    wild-type amino acids so PDBFixer/OpenMM can cleanly rebuild wild-type side chains.
+    Returns ``(threaded_residues, n_mutated)``.
+    """
+    reference = ref or load_reference()
+    if chain == "alpha":
+        v_map = reference.trav
+        j_map = reference.traj
+    elif chain == "beta":
+        v_map = reference.trbv
+        j_map = reference.trbj
+    else:
+        raise ValueError(f"Unsupported TCR chain {chain!r}; expected 'alpha' or 'beta'.")
+
+    if v_gene not in v_map:
+        raise KeyError(f"Unknown TCRAFT V gene {v_gene!r} for chain {chain!r}.")
+    if j_gene not in j_map:
+        raise KeyError(f"Unknown TCRAFT J gene {j_gene!r} for chain {chain!r}.")
+
+    v_seq = v_map[v_gene]
+    j_seq = j_map[j_gene]
+    cdr3_start_idx, cdr3_end_idx = cdr3_span
+
+    threaded: list[ResidueData] = []
+    n_mutated = 0
+    for idx, res in enumerate(residues):
+        wt_aa: str | None = None
+        if 0 <= idx <= cdr3_start_idx:
+            v_idx = len(v_seq) - 1 - (cdr3_start_idx - idx)
+            if 0 <= v_idx < len(v_seq):
+                wt_aa = v_seq[v_idx]
+        elif idx >= cdr3_end_idx:
+            j_idx = idx - cdr3_end_idx
+            if 0 <= j_idx < len(j_seq):
+                wt_aa = j_seq[j_idx]
+
+        if wt_aa is not None and res.aa.upper() != wt_aa:
+            wt_resname = AA1_TO_3[wt_aa]
+            keep_atoms = {"N", "CA", "C", "O"} if wt_aa == "G" else {"N", "CA", "C", "O", "CB"}
+            new_atoms = [
+                AtomRecord(
+                    name=atom.name,
+                    element=atom.element,
+                    resname=wt_resname,
+                    seqid=atom.seqid,
+                    icode=atom.icode,
+                    chain_id=atom.chain_id,
+                    x=atom.x,
+                    y=atom.y,
+                    z=atom.z,
+                    occupancy=atom.occupancy,
+                    bfactor=atom.bfactor,
+                    altloc=atom.altloc,
+                    group_pdb=atom.group_pdb,
+                )
+                for atom in res.atoms
+                if atom.name.strip().upper() in keep_atoms
+            ]
+            threaded.append(
+                ResidueData(
+                    chain_id=res.chain_id,
+                    seqid=res.seqid,
+                    icode=res.icode,
+                    resname=wt_resname,
+                    aa=wt_aa,
+                    atoms=new_atoms,
+                )
+            )
+            n_mutated += 1
+        else:
+            threaded.append(
+                ResidueData(
+                    chain_id=res.chain_id,
+                    seqid=res.seqid,
+                    icode=res.icode,
+                    resname=res.resname,
+                    aa=res.aa,
+                    atoms=list(res.atoms),
+                )
+            )
+    return threaded, n_mutated
 
 
 def score_v_pair_expression_prior(
@@ -2349,6 +2467,9 @@ def build_docked_twins(
     ref: CompetitionReference | None = None,
     gates: GeometryGates | None = None,
     mhc_only_mode: Literal["remove_peptide", "poly_ala_p4_p8"] = "remove_peptide",
+    min_v_identity: float = 0.70,
+    thread_wildtype_germline: bool = True,
+    germline_repacked: bool = False,
 ) -> tuple[ScaffoldRecord, DockingGeometry, GermlineFitScore] | None:
     """Align a template TCR onto a positive pMHC + all WT decoys and write 5-chain twin CIFs.
 
@@ -2358,8 +2479,8 @@ def build_docked_twins(
       - ``{out_dir}/docked/{target_id}/{scaffold_id}_mhc_only.cif``
 
     Returns ``None`` if TCRAFT germline mapping fails (unknown V/J, bad CDR3 length/anchors,
-    or missing chains). Note: geometry-gate filtering is left to the caller so callers can
-    inspect raw geometry if desired.
+    low V-gene identity, or missing chains). Note: geometry-gate filtering is left to the
+    caller so callers can inspect raw geometry if desired.
     """
     reference = ref or load_reference()
     gate_cfg = gates or GeometryGates()
@@ -2378,6 +2499,7 @@ def build_docked_twins(
         metadata_v=entry.v_alpha if entry else None,
         metadata_j=entry.j_alpha if entry else None,
         metadata_cdr3=entry.cdr3_alpha if entry else None,
+        min_v_identity=min_v_identity,
     )
     beta_info = extract_tcr_cdr3_and_genes(
         template_st.chain_sequence(roles["beta_chain"]),
@@ -2386,6 +2508,7 @@ def build_docked_twins(
         metadata_v=entry.v_beta if entry else None,
         metadata_j=entry.j_beta if entry else None,
         metadata_cdr3=entry.cdr3_beta if entry else None,
+        min_v_identity=min_v_identity,
     )
     if alpha_info is None or beta_info is None:
         return None
@@ -2402,6 +2525,31 @@ def build_docked_twins(
 
     tcr_d = _transform_residues(alpha_var_raw, rot, trans, CHAIN_TCR_ALPHA, renumber_from=1)
     tcr_e = _transform_residues(beta_var_raw, rot, trans, CHAIN_TCR_BETA, renumber_from=1)
+
+    if thread_wildtype_germline:
+        tcr_d, n_mut_a = thread_tcr_to_wildtype_germline(
+            tcr_d,
+            "alpha",
+            alpha_info["v_gene"],
+            alpha_info["j_gene"],
+            (alpha_info["cdr3_start_idx"], alpha_info["cdr3_end_idx"]),
+            ref=reference,
+        )
+        tcr_e, n_mut_b = thread_tcr_to_wildtype_germline(
+            tcr_e,
+            "beta",
+            beta_info["v_gene"],
+            beta_info["j_gene"],
+            (beta_info["cdr3_start_idx"], beta_info["cdr3_end_idx"]),
+            ref=reference,
+        )
+        if n_mut_a or n_mut_b:
+            logger.debug(
+                "Scaffold %s threaded to WT germline (alpha=%d, beta=%d mutated).",
+                scaffold_id,
+                n_mut_a,
+                n_mut_b,
+            )
 
     target_base = _normalize_pmhc_chains(target_pmhc_st, name=f"{scaffold_id}_target")
     target_chains = {
@@ -2480,6 +2628,9 @@ def build_docked_twins(
         docked_target_cif=str(target_cif),
         docked_wt_cifs_json=json.dumps(wt_paths, sort_keys=True),
         docked_mhc_only_cif=str(mhc_only_cif),
+        v_alpha_identity=alpha_info["v_identity"],
+        v_beta_identity=beta_info["v_identity"],
+        germline_repacked=germline_repacked,
     )
     return record, geom, fit
 
@@ -2555,6 +2706,10 @@ def build_dock_atlas(
     offline_metadata: Path | str | None = None,
     max_resolution: float = 3.5,
     max_templates: int = 200,
+    min_v_identity: float = 0.95,
+    max_germline_clashes: int = 1,
+    thread_wildtype_germline: bool = True,
+    allow_clashing_backfill: bool = False,
     mhc_only_mode: Literal["remove_peptide", "poly_ala_p4_p8"] = "remove_peptide",
     allow_network: bool = True,
     ref: CompetitionReference | None = None,
@@ -2643,6 +2798,7 @@ def build_dock_atlas(
                 metadata_v=entry.v_alpha,
                 metadata_j=entry.j_alpha,
                 metadata_cdr3=entry.cdr3_alpha,
+                min_v_identity=min_v_identity,
             )
             beta_info = extract_tcr_cdr3_and_genes(
                 st.chain_sequence(roles["beta_chain"]),
@@ -2651,6 +2807,7 @@ def build_dock_atlas(
                 metadata_v=entry.v_beta,
                 metadata_j=entry.j_beta,
                 metadata_cdr3=entry.cdr3_beta,
+                min_v_identity=min_v_identity,
             )
             if alpha_info is None or beta_info is None:
                 continue
@@ -2689,6 +2846,16 @@ def build_dock_atlas(
                     dict[str, Any],
                 ]
             ] = []
+            clashing_deferred: list[
+                tuple[
+                    float,
+                    StcrdabEntry,
+                    StructureData,
+                    dict[str, str],
+                    dict[str, Any],
+                    dict[str, Any],
+                ]
+            ] = []
             for entry, tpl_st, roles, alpha_info, beta_info in loaded_templates:
                 try:
                     mob_pts, tgt_pts = _pair_groove_ca_coords(
@@ -2703,6 +2870,23 @@ def build_dock_atlas(
                     ]
                     tcr_d = _transform_residues(a_var, rot, trans, CHAIN_TCR_ALPHA, renumber_from=1)
                     tcr_e = _transform_residues(b_var, rot, trans, CHAIN_TCR_BETA, renumber_from=1)
+                    if thread_wildtype_germline:
+                        tcr_d, _ = thread_tcr_to_wildtype_germline(
+                            tcr_d,
+                            "alpha",
+                            alpha_info["v_gene"],
+                            alpha_info["j_gene"],
+                            (alpha_info["cdr3_start_idx"], alpha_info["cdr3_end_idx"]),
+                            ref=reference,
+                        )
+                        tcr_e, _ = thread_tcr_to_wildtype_germline(
+                            tcr_e,
+                            "beta",
+                            beta_info["v_gene"],
+                            beta_info["j_gene"],
+                            (beta_info["cdr3_start_idx"], beta_info["cdr3_end_idx"]),
+                            ref=reference,
+                        )
                     preview = StructureData(
                         name="preview",
                         chains={
@@ -2738,7 +2922,30 @@ def build_dock_atlas(
                         tcr_com_x_A=geom.tcr_com_x_A,
                         mhc_res=pos_st.chains.get(CHAIN_HLA_HEAVY, []),
                     )
-                    scored.append((fit.germline_score, entry, tpl_st, roles, alpha_info, beta_info))
+                    cand_tuple = (
+                        fit.germline_score,
+                        entry,
+                        tpl_st,
+                        roles,
+                        alpha_info,
+                        beta_info,
+                    )
+                    if (
+                        max_germline_clashes >= 0
+                        and fit.germline_pep_clashes > max_germline_clashes
+                    ):
+                        if allow_clashing_backfill:
+                            clashing_deferred.append(cand_tuple)
+                        else:
+                            logger.debug(
+                                "Rejecting template %s on %s: germline_pep_clashes=%d > %d.",
+                                entry.pdb_id,
+                                pos_conf.conformer_id,
+                                fit.germline_pep_clashes,
+                                max_germline_clashes,
+                            )
+                        continue
+                    scored.append(cand_tuple)
                 except Exception as exc:
                     logger.debug(
                         "Template %s failed scoring on %s: %s",
@@ -2801,6 +3008,12 @@ def build_dock_atlas(
                     selected.append(item)
                     if len(selected) >= top_k_per_conformer:
                         break
+            if allow_clashing_backfill and len(selected) < top_k_per_conformer:
+                clashing_deferred.sort(key=lambda item: (-item[0], item[1].pdb_id))
+                for item in clashing_deferred:
+                    selected.append(item)
+                    if len(selected) >= top_k_per_conformer:
+                        break
 
             for _, entry, tpl_st, roles, _, _ in selected:
                 scaffold_id = f"{tid}_{pos_conf.conformer_id}_{entry.pdb_id}"
@@ -2818,6 +3031,8 @@ def build_dock_atlas(
                     ref=reference,
                     gates=manifest.geometry_gates,
                     mhc_only_mode=mhc_only_mode,
+                    min_v_identity=min_v_identity,
+                    thread_wildtype_germline=thread_wildtype_germline,
                 )
                 if built is not None:
                     all_records.append(built[0])
@@ -2826,6 +3041,137 @@ def build_dock_atlas(
     write_records_csv(all_records, csv_path, DOCK_ATLAS_COLUMNS)
     logger.info("Wrote %d scaffold records to %s", len(all_records), csv_path)
     return all_records
+
+
+def _locate_relaxed_cif(relaxed_root: Path, orig_path: str, target_id: str) -> Path | None:
+    if not orig_path:
+        return None
+    name = Path(orig_path).name
+    for cand in (
+        relaxed_root / "docked" / target_id / name,
+        relaxed_root / target_id / name,
+        relaxed_root / name,
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_cdr3_span_in_chain(
+    chain_seq: str,
+    cdr3_seq: str,
+    chain: Literal["alpha", "beta"],
+    reference: CompetitionReference,
+) -> tuple[int, int] | None:
+    if cdr3_seq:
+        pos = chain_seq.find(cdr3_seq)
+        if pos >= 0:
+            return (pos, pos + len(cdr3_seq) - 1)
+    info = extract_tcr_cdr3_and_genes(chain_seq, chain, reference, min_v_identity=0.70)
+    if info is None:
+        return None
+    return (int(info["cdr3_start_idx"]), int(info["cdr3_end_idx"]))
+
+
+def rescore_relaxed_dock_atlas(
+    scaffolds_csv: Path | str,
+    relaxed_dir: Path | str,
+    manifest: DesignManifest,
+    out_csv: Path | str | None = None,
+    *,
+    ref: CompetitionReference | None = None,
+    max_germline_clashes: int = 1,
+) -> list[ScaffoldRecord]:
+    """Re-score relaxed scaffold CIFs and emit updated ``ScaffoldRecord`` rows.
+
+    Locates each scaffold's relaxed target/WT/MHC-only CIFs under ``relaxed_dir``
+    (checking ``<relaxed_dir>/docked/<target_id>/<basename>``,
+    ``<relaxed_dir>/<target_id>/<basename>``, and ``<relaxed_dir>/<basename>``),
+    recomputes docking geometry and germline fit on the relaxed target CIF,
+    filters out rows exceeding ``max_germline_clashes`` (when non-negative),
+    and sets ``germline_repacked=True``.
+    """
+    reference = ref or load_reference()
+    relaxed_root = Path(relaxed_dir)
+    records = read_records_csv(scaffolds_csv, ScaffoldRecord)
+    updated: list[ScaffoldRecord] = []
+
+    for rec in records:
+        target_cif = _locate_relaxed_cif(relaxed_root, rec.docked_target_cif, rec.target_id)
+        if target_cif is None:
+            logger.warning(
+                "Missing relaxed target CIF for scaffold %s (expected basename %s under %s).",
+                rec.scaffold_id,
+                Path(rec.docked_target_cif).name,
+                relaxed_root,
+            )
+            continue
+
+        st = read_structure(target_cif)
+        geom = compute_docking_geometry(st)
+        tcr_d = st.chains.get(CHAIN_TCR_ALPHA, [])
+        tcr_e = st.chains.get(CHAIN_TCR_BETA, [])
+        cdr3a_span = _find_cdr3_span_in_chain(
+            st.chain_sequence(CHAIN_TCR_ALPHA), rec.template_cdr3_alpha, "alpha", reference
+        )
+        cdr3b_span = _find_cdr3_span_in_chain(
+            st.chain_sequence(CHAIN_TCR_BETA), rec.template_cdr3_beta, "beta", reference
+        )
+        expr_prior = score_v_pair_expression_prior(rec.v_alpha, rec.v_beta, ref=reference)
+        fit = score_germline_fit(
+            tcr_d,
+            tcr_e,
+            st.chains.get(CHAIN_PEPTIDE, []),
+            cdr3a_span=cdr3a_span,
+            cdr3b_span=cdr3b_span,
+            crossing_angle_deg=geom.crossing_angle_deg,
+            incident_angle_deg=geom.incident_angle_deg,
+            canonical_polarity=geom.canonical_polarity,
+            expression_prior=expr_prior,
+            gates=manifest.geometry_gates,
+            tcr_com_x_A=geom.tcr_com_x_A,
+            mhc_res=st.chains.get(CHAIN_HLA_HEAVY, []),
+        )
+        if max_germline_clashes >= 0 and fit.germline_pep_clashes > max_germline_clashes:
+            logger.warning(
+                "Dropping relaxed scaffold %s: germline_pep_clashes=%d > %d.",
+                rec.scaffold_id,
+                fit.germline_pep_clashes,
+                max_germline_clashes,
+            )
+            continue
+
+        orig_wt_map: dict[str, str] = (
+            json.loads(rec.docked_wt_cifs_json) if rec.docked_wt_cifs_json else {}
+        )
+        new_wt_map: dict[str, str] = {}
+        for wt_id, wt_orig in orig_wt_map.items():
+            relaxed_wt = _locate_relaxed_cif(relaxed_root, wt_orig, rec.target_id)
+            new_wt_map[wt_id] = str(relaxed_wt) if relaxed_wt is not None else wt_orig
+
+        relaxed_mhc = _locate_relaxed_cif(relaxed_root, rec.docked_mhc_only_cif, rec.target_id)
+        new_mhc = str(relaxed_mhc) if relaxed_mhc is not None else rec.docked_mhc_only_cif
+
+        updated.append(
+            replace(
+                rec,
+                crossing_angle_deg=geom.crossing_angle_deg,
+                incident_angle_deg=geom.incident_angle_deg,
+                canonical_polarity=geom.canonical_polarity,
+                germline_pep_clashes=fit.germline_pep_clashes,
+                germline_pep_contacts=fit.germline_pep_contacts,
+                germline_score=fit.germline_score,
+                docked_target_cif=str(target_cif),
+                docked_wt_cifs_json=json.dumps(new_wt_map, sort_keys=True),
+                docked_mhc_only_cif=new_mhc,
+                germline_repacked=True,
+            )
+        )
+
+    if out_csv is not None:
+        write_records_csv(updated, out_csv, DOCK_ATLAS_COLUMNS)
+        logger.info("Wrote %d rescored relaxed scaffold records to %s", len(updated), out_csv)
+    return updated
 
 
 def format_scaffold_summary_table(records: Iterable[ScaffoldRecord]) -> str:

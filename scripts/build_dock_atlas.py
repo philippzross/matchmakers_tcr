@@ -86,6 +86,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Maximum number of candidate template PDBs to evaluate (default: 200).",
     )
     parser.add_argument(
+        "--min-v-identity",
+        type=float,
+        default=0.95,
+        help="Minimum TCRAFT V-gene sequence identity for template acceptance (default: 0.95).",
+    )
+    parser.add_argument(
+        "--max-germline-clashes",
+        type=int,
+        default=1,
+        help=(
+            "Maximum allowed non-CDR3 germline-peptide heavy-atom clashes (<2.5 A); "
+            "set negative to disable (default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--no-thread-wildtype-germline",
+        action="store_true",
+        help="Disable wild-type TCRAFT germline threading before scoring and writing CIFs.",
+    )
+    parser.add_argument(
+        "--allow-clashing-backfill",
+        action="store_true",
+        help="Allow templates exceeding --max-germline-clashes to backfill when below top-K.",
+    )
+    parser.add_argument(
         "--mhc-only-mode",
         choices=("remove_peptide", "poly_ala_p4_p8"),
         default="remove_peptide",
@@ -149,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
         offline_metadata=args.offline_metadata,
         max_resolution=args.max_resolution,
         max_templates=args.max_templates,
+        min_v_identity=args.min_v_identity,
+        max_germline_clashes=args.max_germline_clashes,
+        thread_wildtype_germline=not args.no_thread_wildtype_germline,
+        allow_clashing_backfill=args.allow_clashing_backfill,
         mhc_only_mode=args.mhc_only_mode,
         allow_network=not args.no_network,
         dry_run=args.dry_run,

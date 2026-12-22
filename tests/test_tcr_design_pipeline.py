@@ -1214,6 +1214,392 @@ def test_dock_atlas_build_docked_twins_and_scaffold_csv(tmp_path: Path) -> None:
     assert parsed.chain_sequence("C") == yls.peptide
 
 
+def test_dock_atlas_metadata_fast_path_computes_real_identity() -> None:
+    from matchmakers_tcr.assembly import assemble_alpha
+    from matchmakers_tcr.pipelines.dock_atlas import extract_tcr_cdr3_and_genes
+
+    ref = load_reference()
+    v_gene = "TRAV1-2"
+    j_gene = "TRAJ33"
+    cdr3 = "CAVRDSNYQLIW"
+    wt_alpha = assemble_alpha(v_gene, cdr3, j_gene, ref, include_constant=False)
+    v_len = len(ref.trav[v_gene])
+
+    # Mutate ~12% of non-anchor V-region residues (~88% identity) while keeping metadata valid.
+    chars = list(wt_alpha)
+    mut_count = max(1, round(0.12 * v_len))
+    mutated_positions = 0
+    for pos in range(5, v_len - 2, 6):
+        if mutated_positions >= mut_count:
+            break
+        orig = chars[pos]
+        chars[pos] = "A" if orig != "A" else "G"
+        mutated_positions += 1
+    mut_alpha = "".join(chars)
+    expected_v_id = round((v_len - mutated_positions) / v_len, 4)
+    assert 0.85 <= expected_v_id <= 0.90
+
+    # Strict gate (0.95) rejects mutant even when STCRDab metadata supplies V/J/CDR3.
+    rejected = extract_tcr_cdr3_and_genes(
+        mut_alpha,
+        "alpha",
+        ref,
+        metadata_v=f"{v_gene}*01",
+        metadata_j=f"{j_gene}*01",
+        metadata_cdr3=cdr3,
+        min_v_identity=0.95,
+    )
+    assert rejected is None
+
+    # Permissive threshold reports exact measured identity instead of hardcoded 1.0.
+    accepted = extract_tcr_cdr3_and_genes(
+        mut_alpha,
+        "alpha",
+        ref,
+        metadata_v=f"{v_gene}*01",
+        metadata_j=f"{j_gene}*01",
+        metadata_cdr3=cdr3,
+        min_v_identity=0.70,
+    )
+    assert accepted is not None
+    assert accepted["v_gene"] == v_gene
+    assert accepted["v_identity"] == pytest.approx(expected_v_id, abs=1e-3)
+    assert accepted["v_identity"] < 0.95
+    assert accepted["j_identity"] == pytest.approx(1.0, abs=1e-4)
+
+
+def test_thread_tcr_to_wildtype_germline_prunes_and_preserves_cdr3() -> None:
+    from matchmakers_tcr.assembly import assemble_alpha
+    from matchmakers_tcr.pipelines.dock_atlas import (
+        AA1_TO_3,
+        AtomRecord,
+        ResidueData,
+        thread_tcr_to_wildtype_germline,
+    )
+
+    ref = load_reference()
+    v_gene = "TRAV1-2"
+    j_gene = "TRAJ33"
+    cdr3 = "CAVRDSNYQLIW"
+    v_seq = ref.trav[v_gene]
+    j_seq = ref.traj[j_gene]
+    wt_alpha = assemble_alpha(v_gene, cdr3, j_gene, ref, include_constant=False)
+    cdr3_start = len(v_seq) - 1
+    cdr3_end = cdr3_start + len(cdr3) - 1
+
+    # Pick one WT GLY position in V, one WT non-GLY (not G) in V, and one WT non-GLY in J.
+    v_gly_idx = next(i for i in range(10, cdr3_start - 2) if v_seq[i] == "G")
+    v_nongly_idx = next(i for i in range(10, cdr3_start - 2) if v_seq[i] not in {"G", "A", "C"})
+    j_mut_idx = cdr3_end + 3
+    j_wt_aa = j_seq[3]
+    cdr3_int_idx = cdr3_start + 3
+
+    def _rich_res(idx: int, aa: str) -> ResidueData:
+        rn = AA1_TO_3[aa]
+        atom_names = ("N", "CA", "C", "O", "CB", "CG", "CD")
+        return ResidueData(
+            chain_id="D",
+            seqid=idx + 1,
+            icode="",
+            resname=rn,
+            aa=aa,
+            atoms=[
+                AtomRecord(
+                    name=nm,
+                    element=nm[0],
+                    resname=rn,
+                    seqid=idx + 1,
+                    icode="",
+                    chain_id="D",
+                    x=float(idx),
+                    y=float(a_i),
+                    z=1.0,
+                )
+                for a_i, nm in enumerate(atom_names)
+            ],
+        )
+
+    residues = [_rich_res(i, aa) for i, aa in enumerate(wt_alpha)]
+    # Introduce crystal mutations at v_gly_idx (-> ALA), v_nongly_idx (-> LEU), j_mut_idx (-> GLU).
+    residues[v_gly_idx] = _rich_res(v_gly_idx, "A")
+    residues[v_nongly_idx] = _rich_res(v_nongly_idx, "L")
+    j_alt = "E" if j_wt_aa != "E" else "K"
+    residues[j_mut_idx] = _rich_res(j_mut_idx, j_alt)
+    # Give a CDR3 interior residue a distinctive sidechain atom to verify untouched copy.
+    orig_cdr3_atom_names = [a.name for a in residues[cdr3_int_idx].atoms]
+
+    threaded, n_mut = thread_tcr_to_wildtype_germline(
+        residues,
+        "alpha",
+        v_gene,
+        j_gene,
+        (cdr3_start, cdr3_end),
+        ref=ref,
+    )
+    assert n_mut == 3
+    assert len(threaded) == len(residues)
+
+    # WT GLY position: resname updated to GLY and only N, CA, C, O kept (CB pruned!).
+    res_g = threaded[v_gly_idx]
+    assert res_g.resname == "GLY" and res_g.aa == "G"
+    assert {a.name for a in res_g.atoms} == {"N", "CA", "C", "O"}
+    assert all(a.resname == "GLY" for a in res_g.atoms)
+
+    # WT non-GLY V position: resname updated and only N, CA, C, O, CB kept.
+    res_v = threaded[v_nongly_idx]
+    assert res_v.resname == AA1_TO_3[v_seq[v_nongly_idx]] and res_v.aa == v_seq[v_nongly_idx]
+    assert {a.name for a in res_v.atoms} == {"N", "CA", "C", "O", "CB"}
+    assert all(a.resname == res_v.resname for a in res_v.atoms)
+
+    # WT J position: resname updated and pruned cleanly.
+    res_j = threaded[j_mut_idx]
+    assert res_j.resname == AA1_TO_3[j_wt_aa] and res_j.aa == j_wt_aa
+    expected_j_atoms = {"N", "CA", "C", "O"} if j_wt_aa == "G" else {"N", "CA", "C", "O", "CB"}
+    assert {a.name for a in res_j.atoms} == expected_j_atoms
+
+    # CDR3 interior untouched (all sidechain atoms preserved verbatim).
+    assert [a.name for a in threaded[cdr3_int_idx].atoms] == orig_cdr3_atom_names
+    assert threaded[cdr3_int_idx].resname == residues[cdr3_int_idx].resname
+    # Caller input list was not mutated in place.
+    assert residues[v_gly_idx].resname == "ALA"
+
+
+def test_build_dock_atlas_clash_rejection_and_backfill_policy(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.dock_atlas import (
+        AA1_TO_3,
+        StructureData,
+        build_dock_atlas,
+        local_conformer_path,
+        write_mmcif,
+    )
+
+    manifest = load_design_manifest()
+    ref = load_reference()
+    yls = manifest.targets["YLS"]
+
+    base_st = _build_synthetic_tcr_pmhc(crossing_deg=67.9, peptide_seq=yls.peptide)
+    alpha_seq = assemble_alpha("TRAV1-2", "CAVRDSNYQLIW", "TRAJ33", ref, include_constant=False)
+    beta_seq = assemble_beta("TRBV6-5", "CASSLGQAYEQYF", "TRBJ2-7", ref, include_constant=False)
+
+    rad = math.radians(67.9)
+    dx, dy = 8.0 * math.cos(rad), 8.0 * math.sin(rad)
+
+    def _make_template(name: str, *, clash_peptide: bool) -> StructureData:
+        pep_ca = base_st.chains["C"][4].ca_coords()
+        assert pep_ca is not None
+        va_res = []
+        for idx, aa in enumerate(alpha_seq):
+            if clash_peptide and idx in (5, 6, 7):
+                # Non-CDR3 germline residues overlapping peptide P5 (<2.5 A -> 3 clashes).
+                xyz = (pep_ca[0] + 0.1 * (idx - 5), pep_ca[1], pep_ca[2])
+            else:
+                xyz = (-dx, -dy, 18.0 + 0.2 * idx)
+            va_res.append(_make_residue("D", idx + 1, AA1_TO_3[aa], aa, xyz))
+        vb_res = [
+            _make_residue("E", idx + 1, AA1_TO_3[aa], aa, (dx, dy, 18.0 + 0.2 * idx))
+            for idx, aa in enumerate(beta_seq)
+        ]
+        return StructureData(
+            name=name,
+            chains={
+                "A": base_st.chains["A"],
+                "B": base_st.chains["B"],
+                "C": base_st.chains["C"],
+                "D": va_res,
+                "E": vb_res,
+            },
+        )
+
+    out_dir = tmp_path / "atlas_run"
+    for conf in yls.positive_design_conformers:
+        write_mmcif(base_st, local_conformer_path(out_dir, "YLS", conf))
+    wt_st = _build_synthetic_tcr_pmhc(crossing_deg=67.9, peptide_seq=yls.wt_peptide)
+    for conf in yls.negative_eval_conformers:
+        write_mmcif(wt_st, local_conformer_path(out_dir, "YLS", conf))
+
+    pdb_dir = tmp_path / "pdbs"
+    write_mmcif(_make_template("1CLN", clash_peptide=False), pdb_dir / "1CLN.cif")
+    write_mmcif(_make_template("2CLH", clash_peptide=True), pdb_dir / "2CLH.cif")
+
+    meta_tsv = tmp_path / "meta.tsv"
+    meta_tsv.write_text(
+        "pdb\tv_alpha\tj_alpha\tv_beta\tj_beta\tcdr3_alpha\tcdr3_beta\t"
+        "HLA\tresolution\tAchain\tBchain\tMHCchain\tantigen_chain\n"
+        "1CLN\tTRAV1-2\tTRAJ33\tTRBV6-5\tTRBJ2-7\tCAVRDSNYQLIW\tCASSLGQAYEQYF\t"
+        "HLA-A*02:01\t2.0\tD\tE\tA\tC\n"
+        "2CLH\tTRAV1-2\tTRAJ33\tTRBV6-5\tTRBJ2-7\tCAVRDSNYQLIW\tCASSLGQAYEQYF\t"
+        "HLA-A*02:01\t2.1\tD\tE\tA\tC\n",
+        encoding="utf-8",
+    )
+
+    # Default strict policy: clashing template must NOT be backfilled even when top_k=2.
+    strict_recs = build_dock_atlas(
+        manifest,
+        targets=["YLS"],
+        out_dir=out_dir,
+        top_k_per_conformer=2,
+        offline_pdb_dir=pdb_dir,
+        offline_metadata=meta_tsv,
+        min_v_identity=0.95,
+        max_germline_clashes=1,
+        allow_clashing_backfill=False,
+        allow_network=False,
+        ref=ref,
+    )
+    assert strict_recs
+    assert {r.pdb_id for r in strict_recs} == {"1CLN"}
+    assert all(r.germline_pep_clashes <= 1 for r in strict_recs)
+    assert all(r.v_alpha_identity == pytest.approx(1.0) for r in strict_recs)
+    assert all(r.v_beta_identity == pytest.approx(1.0) for r in strict_recs)
+    assert all(r.germline_repacked is False for r in strict_recs)
+
+    # Opt-in backfill allows clashing template when below top_k_per_conformer.
+    backfill_recs = build_dock_atlas(
+        manifest,
+        targets=["YLS"],
+        out_dir=out_dir,
+        top_k_per_conformer=2,
+        offline_pdb_dir=pdb_dir,
+        offline_metadata=meta_tsv,
+        min_v_identity=0.95,
+        max_germline_clashes=1,
+        allow_clashing_backfill=True,
+        allow_network=False,
+        ref=ref,
+    )
+    assert {r.pdb_id for r in backfill_recs} == {"1CLN", "2CLH"}
+    assert any(r.pdb_id == "2CLH" and r.germline_pep_clashes > 1 for r in backfill_recs)
+
+
+def test_rescore_relaxed_dock_atlas_updates_scores_and_flag(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.dock_atlas import (
+        AA1_TO_3,
+        StcrdabEntry,
+        StructureData,
+        build_docked_twins,
+        rescore_relaxed_dock_atlas,
+        write_mmcif,
+    )
+
+    manifest = load_design_manifest()
+    ref = load_reference()
+    yls = manifest.targets["YLS"]
+
+    base_st = _build_synthetic_tcr_pmhc(crossing_deg=67.9, peptide_seq=yls.peptide)
+    alpha_seq = assemble_alpha("TRAV1-2", "CAVRDSNYQLIW", "TRAJ33", ref, include_constant=False)
+    beta_seq = assemble_beta("TRBV6-5", "CASSLGQAYEQYF", "TRBJ2-7", ref, include_constant=False)
+    rad = math.radians(67.9)
+    dx, dy = 8.0 * math.cos(rad), 8.0 * math.sin(rad)
+    va_res = [
+        _make_residue("D", idx + 1, AA1_TO_3[aa], aa, (-dx, -dy, 18.0 + 0.2 * idx))
+        for idx, aa in enumerate(alpha_seq)
+    ]
+    vb_res = [
+        _make_residue("E", idx + 1, AA1_TO_3[aa], aa, (dx, dy, 18.0 + 0.2 * idx))
+        for idx, aa in enumerate(beta_seq)
+    ]
+    tpl_st = StructureData(
+        name="tpl",
+        chains={
+            "A": base_st.chains["A"],
+            "B": base_st.chains["B"],
+            "C": base_st.chains["C"],
+            "D": va_res,
+            "E": vb_res,
+        },
+    )
+    wt_structs = {
+        yls.negative_eval_conformers[0].conformer_id: _build_synthetic_tcr_pmhc(
+            crossing_deg=67.9, peptide_seq=yls.wt_peptide
+        )
+    }
+    entry = StcrdabEntry(
+        pdb_id="1RLX",
+        v_alpha="TRAV1-2",
+        j_alpha="TRAJ33",
+        v_beta="TRBV6-5",
+        j_beta="TRBJ2-7",
+        cdr3_alpha="CAVRDSNYQLIW",
+        cdr3_beta="CASSLGQAYEQYF",
+    )
+
+    out_dir = tmp_path / "orig"
+    built = build_docked_twins(
+        tpl_st,
+        tpl_st,
+        wt_structs,
+        scaffold_id="YLS_MD0_1RLX",
+        target_id="YLS",
+        conformer_id="YLS_MD0",
+        pdb_id="1RLX",
+        out_dir=out_dir,
+        template_chains={
+            "mhc_chain": "A",
+            "peptide_chain": "C",
+            "alpha_chain": "D",
+            "beta_chain": "E",
+        },
+        entry=entry,
+        ref=ref,
+        gates=manifest.geometry_gates,
+    )
+    assert built is not None
+    orig_rec = built[0]
+    assert orig_rec.germline_repacked is False
+    assert orig_rec.v_alpha_identity == pytest.approx(1.0)
+    assert orig_rec.v_beta_identity == pytest.approx(1.0)
+
+    scaf_csv = out_dir / "dock_atlas_scaffolds.csv"
+    write_records_csv([orig_rec], scaf_csv, DOCK_ATLAS_COLUMNS)
+
+    # Stage a relaxed twin directory where target gets a favorable non-CDR3 peptide contact.
+    relaxed_dir = tmp_path / "relaxed"
+    pep_ca = base_st.chains["C"][4].ca_coords()
+    assert pep_ca is not None
+    va_rel = list(va_res)
+    va_rel[5] = _make_residue(
+        "D",
+        6,
+        AA1_TO_3[alpha_seq[5]],
+        alpha_seq[5],
+        (pep_ca[0], pep_ca[1], pep_ca[2] + 3.6),
+    )
+    relaxed_target = StructureData(
+        name="relaxed_target",
+        chains={
+            "A": base_st.chains["A"],
+            "B": base_st.chains["B"],
+            "C": base_st.chains["C"],
+            "D": va_rel,
+            "E": vb_res,
+        },
+    )
+    relaxed_target_path = relaxed_dir / "docked" / "YLS" / Path(orig_rec.docked_target_cif).name
+    write_mmcif(relaxed_target, relaxed_target_path)
+    relaxed_mhc_path = relaxed_dir / "docked" / "YLS" / Path(orig_rec.docked_mhc_only_cif).name
+    write_mmcif(relaxed_target, relaxed_mhc_path)
+
+    rescored_csv = relaxed_dir / "dock_atlas_scaffolds_relaxed.csv"
+    rescored = rescore_relaxed_dock_atlas(
+        scaf_csv,
+        relaxed_dir,
+        manifest,
+        out_csv=rescored_csv,
+        ref=ref,
+        max_germline_clashes=1,
+    )
+    assert len(rescored) == 1
+    r = rescored[0]
+    assert r.germline_repacked is True
+    assert r.germline_pep_clashes == 0
+    assert r.germline_pep_contacts > orig_rec.germline_pep_contacts
+    assert r.docked_target_cif == str(relaxed_target_path)
+    assert r.docked_mhc_only_cif == str(relaxed_mhc_path)
+    assert read_records_csv(rescored_csv, ScaffoldRecord, DOCK_ATLAS_COLUMNS) == rescored
+
+
 # ---------------------------------------------------------------------------
 # Stage 3: cofold_screen.py & end-to-end submission validation
 # ---------------------------------------------------------------------------
