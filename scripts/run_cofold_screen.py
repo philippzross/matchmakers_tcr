@@ -21,7 +21,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from matchmakers_tcr.pipelines.cofold_screen import (
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from matchmakers_tcr.pipelines.cofold_screen import (  # noqa: E402
     ENGINE_BOLTZ_CONFIGS,
     SUPPORTED_ENGINES,
     CofoldJobSpec,
@@ -33,7 +37,7 @@ from matchmakers_tcr.pipelines.cofold_screen import (
     score_completed_jobs,
     select_ranked_portfolio,
 )
-from matchmakers_tcr.pipelines.schemas import (
+from matchmakers_tcr.pipelines.schemas import (  # noqa: E402
     ALL_CONFORMER_SCORE_COLUMNS,
     EVALUATED_CANDIDATE_COLUMNS,
     DesignedCandidateRecord,
@@ -77,6 +81,226 @@ def _load_jobs(plan_path: Path) -> list[CofoldJobSpec]:
     return jobs
 
 
+def _resolve_job_input_path(job: CofoldJobSpec, out_dir: Path) -> Path:
+    """Resolve a job input YAML/JSON path, falling back to `out_dir/inputs/<engine>/`."""
+    direct = Path(job.input_path)
+    if direct.is_file():
+        return direct
+    by_name = out_dir / "inputs" / job.engine / direct.name
+    if by_name.is_file():
+        return by_name
+    ext = ".yaml" if job.engine in ENGINE_BOLTZ_CONFIGS else ".json"
+    by_id = out_dir / "inputs" / job.engine / f"{job.job_id}{ext}"
+    if by_id.is_file():
+        return by_id
+    return direct
+
+
+def _has_existing_results(job: CofoldJobSpec, out_dir: Path) -> bool:
+    """Return True if canonical prediction artifacts already exist for a job."""
+    job_results_dir = out_dir / "results" / job.engine / job.job_id
+    if not job_results_dir.is_dir():
+        return False
+    if job.engine in ENGINE_BOLTZ_CONFIGS:
+        return any(job_results_dir.glob("*_model_*.cif")) and any(
+            job_results_dir.glob("confidence_*.json")
+        )
+    return any(job_results_dir.glob("*sample_0.cif"))
+
+
+def _is_job_completed(job: CofoldJobSpec, out_dir: Path, *, backfill_ckpt: bool = False) -> bool:
+    """Check checkpoint or existing prediction artifacts for clean resume."""
+    ckpt_file = out_dir / "checkpoints" / job.engine / f"{job.job_id}.done.json"
+    if ckpt_file.is_file():
+        return True
+    if _has_existing_results(job, out_dir):
+        if backfill_ckpt:
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            ckpt_file.write_text(
+                json.dumps(
+                    {
+                        "job_id": job.job_id,
+                        "engine": job.engine,
+                        "status": "completed_backfilled",
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return True
+    return False
+
+
+def _run_boltz2_chunked(
+    engine: str,
+    engine_jobs: Sequence[CofoldJobSpec],
+    out_dir: Path,
+    *,
+    shard_index: int,
+    num_shards: int,
+    total_shard_jobs: int,
+    completed_so_far: int,
+    chunk_size: int,
+    cache_dir: str | None,
+    seed: int,
+    diffusion_samples: int,
+    recycling_steps: int,
+    sampling_steps: int,
+    use_msa_server: bool,
+    dry_run: bool,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Run pending Boltz-2 jobs for one engine in chunked YAML dirs to amortize weight loading."""
+    if chunk_size < 1:
+        raise ValueError(f"boltz_chunk_size must be >= 1, got {chunk_size}")
+
+    summaries: list[dict[str, Any]] = []
+    chunk_plans: list[dict[str, Any]] = []
+    pending: list[CofoldJobSpec] = []
+    done_count = completed_so_far
+
+    for job in engine_jobs:
+        if _is_job_completed(job, out_dir, backfill_ckpt=not dry_run):
+            summaries.append({"job_id": job.job_id, "engine": engine, "status": "skipped_cached"})
+            done_count += 1
+        else:
+            pending.append(job)
+
+    if not pending:
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine={engine} "
+            f"all {len(engine_jobs)} jobs already cached ({done_count}/{total_shard_jobs})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return summaries, done_count, chunk_plans
+
+    boltz_cache = cache_dir or os.environ.get("BOLTZ_CACHE", str(Path.home() / ".boltz"))
+    env = os.environ.copy()
+    env["BOLTZ_CACHE"] = boltz_cache
+    env["PYTHONUNBUFFERED"] = "1"
+
+    n_chunks = (len(pending) + chunk_size - 1) // chunk_size
+    for chunk_idx in range(n_chunks):
+        chunk_jobs = pending[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+        chunk_root = out_dir / "tmp" / engine / f"shard_{shard_index}" / f"chunk_{chunk_idx:04d}"
+        chunk_yaml_dir = chunk_root / "yamls"
+        chunk_out_dir = chunk_root / "out"
+
+        cmd = build_boltz2_cli_command(
+            chunk_yaml_dir,
+            chunk_out_dir,
+            boltz_cache,
+            engine=engine,
+            diffusion_samples=diffusion_samples,
+            recycling_steps=recycling_steps,
+            sampling_steps=sampling_steps,
+            seed=seed,
+            use_msa_server=use_msa_server,
+        )
+        chunk_plans.append(
+            {
+                "engine": engine,
+                "chunk_index": chunk_idx,
+                "n_jobs": len(chunk_jobs),
+                "first_job_id": chunk_jobs[0].job_id,
+                "last_job_id": chunk_jobs[-1].job_id,
+                "cmd": cmd,
+            }
+        )
+
+        if dry_run:
+            for job in chunk_jobs:
+                summaries.append(
+                    {
+                        "job_id": job.job_id,
+                        "engine": engine,
+                        "status": "dry_run",
+                        "chunk_index": chunk_idx,
+                    }
+                )
+            continue
+
+        shutil.rmtree(chunk_root, ignore_errors=True)
+        chunk_yaml_dir.mkdir(parents=True, exist_ok=True)
+        chunk_out_dir.mkdir(parents=True, exist_ok=True)
+
+        for job in chunk_jobs:
+            src_yaml = _resolve_job_input_path(job, out_dir)
+            if not src_yaml.is_file():
+                raise FileNotFoundError(
+                    f"Missing Boltz-2 input YAML for {job.job_id}: {src_yaml}"
+                )
+            shutil.copy2(src_yaml, chunk_yaml_dir / f"{job.job_id}.yaml")
+
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine={engine} "
+            f"starting chunk {chunk_idx + 1}/{n_chunks} ({len(chunk_jobs)} jobs) | "
+            f"progress={done_count}/{total_shard_jobs}",
+            file=sys.stderr,
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, env=env, stdout=sys.stderr, stderr=sys.stderr, text=True)
+        chunk_elapsed = round(time.perf_counter() - t0, 2)
+
+        # Salvage any completed predictions in the chunk before checking returncode so
+        # interrupted or partially failed chunks still resume cleanly on restart.
+        copied_in_chunk = 0
+        missing_jobs: list[str] = []
+        per_job_elapsed = round(chunk_elapsed / max(1, len(chunk_jobs)), 2)
+        for job in chunk_jobs:
+            pred_dirs = list(chunk_out_dir.glob(f"boltz_results_*/predictions/{job.job_id}"))
+            pred_dir = pred_dirs[0] if pred_dirs else None
+            has_cif = bool(pred_dir and any(pred_dir.glob("*_model_*.cif")))
+            if not pred_dir or not has_cif:
+                missing_jobs.append(job.job_id)
+                continue
+            job_results_dir = out_dir / "results" / engine / job.job_id
+            job_results_dir.mkdir(parents=True, exist_ok=True)
+            for artifact in pred_dir.iterdir():
+                if artifact.is_file():
+                    shutil.copy2(artifact, job_results_dir / artifact.name)
+            ckpt_file = out_dir / "checkpoints" / engine / f"{job.job_id}.done.json"
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "job_id": job.job_id,
+                "engine": engine,
+                "status": "completed",
+                "elapsed_sec": per_job_elapsed,
+                "chunk_elapsed_sec": chunk_elapsed,
+                "chunk_size": len(chunk_jobs),
+                "seed": seed,
+            }
+            ckpt_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            summaries.append(meta)
+            copied_in_chunk += 1
+            done_count += 1
+
+        shutil.rmtree(chunk_root, ignore_errors=True)
+
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine={engine} "
+            f"finished chunk {chunk_idx + 1}/{n_chunks}: {copied_in_chunk}/{len(chunk_jobs)} "
+            f"copied in {chunk_elapsed:.1f}s | progress={done_count}/{total_shard_jobs}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Boltz-2 chunk {chunk_idx + 1}/{n_chunks} ({engine}) failed "
+                f"(rc={proc.returncode}; salvaged {copied_in_chunk}/{len(chunk_jobs)} jobs)."
+            )
+        if missing_jobs:
+            raise FileNotFoundError(
+                f"Boltz-2 chunk {chunk_idx + 1}/{n_chunks} ({engine}) produced no model CIF for "
+                f"{len(missing_jobs)}/{len(chunk_jobs)} jobs: {missing_jobs[:5]}"
+            )
+
+    return summaries, done_count, chunk_plans
+
+
 def _run_job_local(
     job: CofoldJobSpec,
     out_dir: Path,
@@ -91,17 +315,18 @@ def _run_job_local(
     use_msa_server: bool,
     dry_run: bool,
 ) -> dict[str, Any]:
-    ckpt_file = out_dir / "checkpoints" / job.engine / f"{job.job_id}.done.json"
-    if ckpt_file.is_file():
-        return {"job_id": job.job_id, "status": "skipped_cached"}
+    if _is_job_completed(job, out_dir, backfill_ckpt=not dry_run):
+        return {"job_id": job.job_id, "engine": job.engine, "status": "skipped_cached"}
 
+    ckpt_file = out_dir / "checkpoints" / job.engine / f"{job.job_id}.done.json"
     job_results_dir = out_dir / "results" / job.engine / job.job_id
     tmp_dir = out_dir / "tmp" / job.engine / job.job_id
+    input_path = _resolve_job_input_path(job, out_dir)
 
     if job.engine in ENGINE_BOLTZ_CONFIGS:
         boltz_cache = cache_dir or os.environ.get("BOLTZ_CACHE", str(Path.home() / ".boltz"))
         cmd = build_boltz2_cli_command(
-            job.input_path,
+            input_path,
             tmp_dir,
             boltz_cache,
             engine=job.engine,
@@ -116,7 +341,7 @@ def _run_job_local(
         env["PYTHONUNBUFFERED"] = "1"
     else:
         cmd = build_protenix_cli_command(
-            job.input_path,
+            input_path,
             tmp_dir,
             model_name=protenix_model,
             seeds=(seed,),
@@ -129,7 +354,10 @@ def _run_job_local(
         env["PYTHONUNBUFFERED"] = "1"
 
     if dry_run:
-        return {"job_id": job.job_id, "status": "dry_run", "cmd": cmd}
+        return {"job_id": job.job_id, "engine": job.engine, "status": "dry_run", "cmd": cmd}
+
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Missing co-fold input for {job.job_id}: {input_path}")
 
     shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -171,7 +399,7 @@ def _run_job_local(
         "elapsed_sec": elapsed,
         "seed": seed,
     }
-    ckpt_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    ckpt_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
 
 
@@ -283,6 +511,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--recycling-steps", type=int, default=3, help="Boltz-2 recycling steps.")
     parser.add_argument("--sampling-steps", type=int, default=200, help="Boltz-2 sampling steps.")
     parser.add_argument(
+        "--boltz-chunk-size",
+        type=int,
+        default=30,
+        help=(
+            "Number of pending Boltz-2 YAMLs run per `boltz predict <chunk_dir>` call "
+            "during --mode run-local (amortizes model weight loading)."
+        ),
+    )
+    parser.add_argument(
         "--shard-index",
         type=int,
         default=0,
@@ -310,6 +547,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional override path for all_conformer_scores.csv.",
     )
     parser.add_argument(
+        "--per-engine-json",
+        default=None,
+        help="Optional override path for per_engine_evaluated.json during --mode score.",
+    )
+    parser.add_argument(
         "--max-per-scaffold",
         type=int,
         default=8,
@@ -334,6 +576,39 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _serialize_per_engine_record(rec: EvaluatedCandidateRecord) -> dict[str, Any]:
+    """Serialize an EvaluatedCandidateRecord for `per_engine_evaluated.json`."""
+    return {
+        "candidate_id": rec.candidate_id,
+        "target_id": rec.target_id,
+        "design_conformer_id": rec.design_conformer_id,
+        "scaffold_id": rec.scaffold_id,
+        "target_iptm": rec.target_iptm,
+        "wt_iptm": rec.wt_iptm,
+        "delta_iptm": rec.delta_iptm_target_minus_wt,
+        "target_cdr3_pep_ipae": rec.target_cdr3_pep_ipae,
+        "wt_cdr3_pep_ipae": rec.wt_cdr3_pep_ipae,
+        "delta_ipae": rec.delta_ipae_wt_minus_target,
+        "decoy_max_iptm": rec.decoy_max_iptm,
+        "crossing_angle_deg": rec.crossing_angle_deg,
+        "incident_angle_deg": rec.incident_angle_deg,
+        "canonical_polarity": rec.canonical_polarity,
+        "pep_contact_fraction": rec.pep_contact_fraction,
+        "pep_contacts": rec.pep_contacts,
+        "pep_contacts_p4_p8": rec.pep_contacts_p4_p8,
+        "hydrophobic_mhc": rec.hydrophobic_mhc,
+        "contacts_hla_r65": rec.contacts_hla_r65,
+        "mhc_alpha1_fraction": rec.mhc_alpha1_fraction,
+        "tcr_com_x_A": rec.tcr_com_x_A,
+        "tcr_com_z_A": rec.tcr_com_z_A,
+        "pep_hbonds": rec.pep_hbonds,
+        "cdr3b_hydrophobic_frac": rec.cdr3b_hydrophobic_frac,
+        "induced_fit_nearest_conformer": rec.induced_fit_nearest_conformer,
+        "induced_fit_pep_rmsd": rec.induced_fit_pep_rmsd,
+        "final_score": rec.final_score,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     manifest = load_design_manifest(args.manifest)
@@ -345,6 +620,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(args.all_conformer_csv)
         if args.all_conformer_csv
         else out_dir / "all_conformer_scores.csv"
+    )
+    per_engine_json = (
+        Path(args.per_engine_json)
+        if args.per_engine_json
+        else out_dir / "per_engine_evaluated.json"
     )
     plan_path = out_dir / "cofold_jobs.json"
 
@@ -418,10 +698,48 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Invalid shard arguments: shard_index={args.shard_index}, "
                 f"num_shards={args.num_shards}"
             )
-        shard_jobs = [j for idx, j in enumerate(jobs) if idx % args.num_shards == args.shard_index]
+        if args.boltz_chunk_size < 1:
+            raise ValueError(f"--boltz-chunk-size must be >= 1, got {args.boltz_chunk_size}")
 
-        summaries = [
-            _run_job_local(
+        shard_jobs = [j for idx, j in enumerate(jobs) if idx % args.num_shards == args.shard_index]
+        total_shard_jobs = len(shard_jobs)
+        summaries: list[dict[str, Any]] = []
+        chunk_plans: list[dict[str, Any]] = []
+        done_count = 0
+
+        # Group Boltz-2 jobs by engine and run in chunked YAML directories.
+        boltz_engines_present: list[str] = []
+        for eng in args.engines:
+            if eng in ENGINE_BOLTZ_CONFIGS and eng not in boltz_engines_present:
+                boltz_engines_present.append(eng)
+        for eng in boltz_engines_present:
+            eng_jobs = [j for j in shard_jobs if j.engine == eng]
+            if not eng_jobs:
+                continue
+            eng_summaries, done_count, eng_chunks = _run_boltz2_chunked(
+                eng,
+                eng_jobs,
+                out_dir,
+                shard_index=args.shard_index,
+                num_shards=args.num_shards,
+                total_shard_jobs=total_shard_jobs,
+                completed_so_far=done_count,
+                chunk_size=args.boltz_chunk_size,
+                cache_dir=args.boltz_cache,
+                seed=args.seed,
+                diffusion_samples=args.diffusion_samples,
+                recycling_steps=args.recycling_steps,
+                sampling_steps=args.sampling_steps,
+                use_msa_server=args.use_msa_server,
+                dry_run=args.dry_run,
+            )
+            summaries.extend(eng_summaries)
+            chunk_plans.extend(eng_chunks)
+
+        # Run non-Boltz jobs (e.g., Protenix) per job with checkpointing.
+        other_jobs = [j for j in shard_jobs if j.engine not in ENGINE_BOLTZ_CONFIGS]
+        for job in other_jobs:
+            meta = _run_job_local(
                 job,
                 out_dir,
                 cache_dir=args.boltz_cache,
@@ -434,23 +752,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 use_msa_server=args.use_msa_server,
                 dry_run=args.dry_run,
             )
-            for job in shard_jobs
-        ]
-        print(
-            json.dumps(
-                {
-                    "mode": "run-local",
-                    "shard": f"{args.shard_index}/{args.num_shards}",
-                    "n_shard_jobs": len(shard_jobs),
-                    "completed": sum(1 for s in summaries if s["status"] == "completed"),
-                    "skipped_cached": sum(
-                        1 for s in summaries if s["status"] == "skipped_cached"
-                    ),
-                    "dry_run": args.dry_run,
-                },
-                indent=2,
-            )
-        )
+            summaries.append(meta)
+            if meta["status"] in ("completed", "skipped_cached"):
+                done_count += 1
+                if not args.dry_run:
+                    print(
+                        f"[run_cofold_screen] shard={args.shard_index}/{args.num_shards} "
+                        f"engine={job.engine} job={job.job_id} status={meta['status']} | "
+                        f"progress={done_count}/{total_shard_jobs}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        n_chunks_by_engine: dict[str, int] = {}
+        for cp in chunk_plans:
+            eng = str(cp["engine"])
+            n_chunks_by_engine[eng] = n_chunks_by_engine.get(eng, 0) + 1
+
+        output_summary: dict[str, Any] = {
+            "mode": "run-local",
+            "shard": f"{args.shard_index}/{args.num_shards}",
+            "n_shard_jobs": total_shard_jobs,
+            "boltz_chunk_size": args.boltz_chunk_size,
+            "n_boltz_chunks_by_engine": n_chunks_by_engine,
+            "completed": sum(1 for s in summaries if s["status"] == "completed"),
+            "skipped_cached": sum(1 for s in summaries if s["status"] == "skipped_cached"),
+            "dry_run": args.dry_run,
+        }
+        if args.dry_run:
+            output_summary["planned_chunks"] = chunk_plans[:6]
+        print(json.dumps(output_summary, indent=2))
         return 0
 
     if args.mode == "score":
@@ -459,6 +790,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             wanted = set(args.targets)
             candidates = [c for c in candidates if c.target_id in wanted]
         jobs = _load_jobs(plan_path)
+        if args.engines:
+            wanted_engines = set(args.engines)
+            jobs = [j for j in jobs if j.engine in wanted_engines]
         evaluated, all_conf_rows = score_completed_jobs(
             jobs,
             candidates,
@@ -469,13 +803,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_records_csv(evaluated, eval_csv, EVALUATED_CANDIDATE_COLUMNS)
         if all_conf_rows:
             write_records_csv(all_conf_rows, all_conf_csv, ALL_CONFORMER_SCORE_COLUMNS)
+
+        per_engine_eval: dict[str, list[dict[str, Any]]] = {}
+        engines_present = sorted({j.engine for j in jobs})
+        if len(engines_present) == 1:
+            per_engine_eval[engines_present[0]] = [
+                _serialize_per_engine_record(r) for r in evaluated
+            ]
+        else:
+            for eng in engines_present:
+                eng_jobs = [j for j in jobs if j.engine == eng]
+                eng_eval, _ = score_completed_jobs(
+                    eng_jobs,
+                    candidates,
+                    out_dir / "results",
+                    manifest,
+                    targets_dir=args.targets_dir,
+                )
+                per_engine_eval[eng] = [_serialize_per_engine_record(r) for r in eng_eval]
+        per_engine_json.parent.mkdir(parents=True, exist_ok=True)
+        per_engine_json.write_text(json.dumps(per_engine_eval, indent=2) + "\n", encoding="utf-8")
+
         print(
             json.dumps(
                 {
                     "mode": "score",
                     "n_evaluated": len(evaluated),
                     "n_conformer_scores": len(all_conf_rows),
+                    "n_by_engine": {eng: len(rows) for eng, rows in per_engine_eval.items()},
                     "evaluated_csv": str(eval_csv),
+                    "all_conformer_csv": str(all_conf_csv) if all_conf_rows else None,
+                    "per_engine_evaluated_json": str(per_engine_json),
                 },
                 indent=2,
             )

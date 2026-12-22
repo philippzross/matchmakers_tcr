@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -2227,5 +2228,486 @@ def test_empirical_stage3_4_interface_metrics_gates_ranking_and_csv_roundtrip(
         assert got.final_score == pytest.approx(exp.final_score, abs=1e-4)
 
 
+# ---------------------------------------------------------------------------
+# RunPod wave orchestration & chunked Boltz-2 run-local / per-engine scoring
+# ---------------------------------------------------------------------------
 
 
+def _load_script_module(script_relpath: str, module_name: str) -> Any:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / script_relpath
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_run_cofold_screen_chunked_boltz2_resume_portable_paths_and_salvage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import types
+
+    from matchmakers_tcr.pipelines.cofold_screen import CofoldJobSpec
+
+    mod = _load_script_module("scripts/run_cofold_screen.py", "run_cofold_screen_testmod")
+    out_dir = tmp_path / "run"
+    inputs_dir = out_dir / "inputs" / "boltz2_xray"
+    inputs_dir.mkdir(parents=True)
+
+    jobs: list[CofoldJobSpec] = []
+    for i in range(5):
+        jid = f"cand_{i:02d}__target__boltz2_xray"
+        yaml_p = inputs_dir / f"{jid}.yaml"
+        yaml_p.write_text(f"version: 1\n# {jid}\n", encoding="utf-8")
+        # Intentionally store a nonexistent remote/old path on job 0 to verify portable fallback.
+        stored_path = f"/nonexistent/old/{jid}.yaml" if i == 0 else str(yaml_p)
+        jobs.append(
+            CofoldJobSpec(
+                job_id=jid,
+                candidate_id=f"cand_{i:02d}",
+                target_id="YLS",
+                condition="target",
+                conformer_id="YLS_MD0",
+                is_wt=False,
+                peptide="YLSGLNYLV",
+                engine="boltz2_xray",
+                method="x-ray diffraction",
+                groove_only=False,
+                include_b2m=True,
+                template_cif_path=None,
+                input_path=stored_path,
+                cdr3_alpha_range=(90, 102),
+                cdr3_beta_range=(92, 105),
+                chain_lengths={"A": 275, "B": 99, "C": 9, "D": 115, "E": 116},
+            )
+        )
+
+    # Pre-seed job 1 with existing results (no checkpoint) to verify backfill & skip.
+    j1_res = out_dir / "results" / "boltz2_xray" / jobs[1].job_id
+    j1_res.mkdir(parents=True)
+    (j1_res / f"{jobs[1].job_id}_model_0.cif").write_text("data_m\n", encoding="utf-8")
+    (j1_res / f"confidence_{jobs[1].job_id}_model_0.json").write_text("{}", encoding="utf-8")
+
+    # Pre-seed job 2 with a checkpoint file to verify direct checkpoint skip.
+    j2_ckpt = out_dir / "checkpoints" / "boltz2_xray" / f"{jobs[2].job_id}.done.json"
+    j2_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    j2_ckpt.write_text('{"status": "completed"}\n', encoding="utf-8")
+
+    invoked_chunks: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        yaml_dir = Path(cmd[2])
+        out_idx = cmd.index("--out_dir") + 1
+        chunk_out = Path(cmd[out_idx])
+        stems = sorted(p.stem for p in yaml_dir.glob("*.yaml"))
+        invoked_chunks.append(stems)
+        for stem in stems:
+            pdir = chunk_out / "boltz_results_yamls" / "predictions" / stem
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / f"{stem}_model_0.cif").write_text("data_ok\n", encoding="utf-8")
+            (pdir / f"confidence_{stem}_model_0.json").write_text('{"iptm": 0.9}', encoding="utf-8")
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # Remaining pending jobs are [0, 3, 4]; with chunk_size=2 -> 2 chunks ([0, 3], [4]).
+    summaries, done_count, chunk_plans = mod._run_boltz2_chunked(
+        "boltz2_xray",
+        jobs,
+        out_dir,
+        shard_index=0,
+        num_shards=1,
+        total_shard_jobs=5,
+        completed_so_far=0,
+        chunk_size=2,
+        cache_dir=str(tmp_path / "cache"),
+        seed=101,
+        diffusion_samples=1,
+        recycling_steps=3,
+        sampling_steps=200,
+        use_msa_server=False,
+        dry_run=False,
+    )
+    assert done_count == 5
+    assert len(chunk_plans) == 2
+    assert invoked_chunks == [
+        [jobs[0].job_id, jobs[3].job_id],
+        [jobs[4].job_id],
+    ]
+    assert (out_dir / "checkpoints" / "boltz2_xray" / f"{jobs[1].job_id}.done.json").is_file()
+    for j in (jobs[0], jobs[3], jobs[4]):
+        res_cif = out_dir / "results" / "boltz2_xray" / j.job_id / f"{j.job_id}_model_0.cif"
+        assert res_cif.is_file()
+        assert (out_dir / "checkpoints" / "boltz2_xray" / f"{j.job_id}.done.json").is_file()
+    assert sum(1 for s in summaries if s["status"] == "skipped_cached") == 2
+    assert sum(1 for s in summaries if s["status"] == "completed") == 3
+
+    # Verify partial chunk failure salvages completed job before raising.
+    salvage_dir = tmp_path / "salvage"
+    s_in = salvage_dir / "inputs" / "boltz2_xray"
+    s_in.mkdir(parents=True)
+    for j in jobs[:2]:
+        (s_in / f"{j.job_id}.yaml").write_text("version: 1\n", encoding="utf-8")
+
+    def _fake_partial_fail(cmd: list[str], **kwargs: Any) -> Any:
+        out_idx = cmd.index("--out_dir") + 1
+        chunk_out = Path(cmd[out_idx])
+        first_stem = jobs[0].job_id
+        pdir = chunk_out / "boltz_results_yamls" / "predictions" / first_stem
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / f"{first_stem}_model_0.cif").write_text("data_salvaged\n", encoding="utf-8")
+        return types.SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(subprocess, "run", _fake_partial_fail)
+    with pytest.raises(RuntimeError, match="salvaged 1/2"):
+        mod._run_boltz2_chunked(
+            "boltz2_xray",
+            jobs[:2],
+            salvage_dir,
+            shard_index=0,
+            num_shards=1,
+            total_shard_jobs=2,
+            completed_so_far=0,
+            chunk_size=2,
+            cache_dir=str(tmp_path / "cache"),
+            seed=101,
+            diffusion_samples=1,
+            recycling_steps=3,
+            sampling_steps=200,
+            use_msa_server=False,
+            dry_run=False,
+        )
+    assert (salvage_dir / "checkpoints" / "boltz2_xray" / f"{jobs[0].job_id}.done.json").is_file()
+    assert not (
+        salvage_dir / "checkpoints" / "boltz2_xray" / f"{jobs[1].job_id}.done.json"
+    ).is_file()
+
+
+def test_run_cofold_screen_score_writes_per_engine_evaluated_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_script_module("scripts/run_cofold_screen.py", "run_cofold_screen_score_testmod")
+    out_dir = tmp_path / "cofold"
+    out_dir.mkdir(parents=True)
+
+    cand = DesignedCandidateRecord(
+        candidate_id="YLS_cand_1",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="YLS_MD0_9WC2",
+        design_engine="ligandmpnn",
+        V_alpha="TRAV13-1",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAASDSNYQLIW",
+        V_beta="TRBV19",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSQDRTYEQYF",
+    )
+    cands_csv = tmp_path / "designed_candidates.csv"
+    write_records_csv([cand], cands_csv, DESIGNED_CANDIDATE_COLUMNS)
+
+    jobs_payload = [
+        {
+            "job_id": f"YLS_cand_1__target__{eng}",
+            "candidate_id": "YLS_cand_1",
+            "target_id": "YLS",
+            "condition": "target",
+            "conformer_id": "YLS_MD0",
+            "is_wt": False,
+            "peptide": "YLSGLNYLV",
+            "engine": eng,
+            "method": "x-ray diffraction" if eng == "boltz2_xray" else "md",
+            "groove_only": False,
+            "include_b2m": True,
+            "template_cif_path": None,
+            "input_path": f"{eng}.yaml",
+            "cdr3_alpha_range": [90, 102],
+            "cdr3_beta_range": [92, 105],
+            "chain_lengths": {"A": 275, "B": 99, "C": 9, "D": 115, "E": 116},
+        }
+        for eng in ("boltz2_xray", "boltz2_md")
+    ]
+    (out_dir / "cofold_jobs.json").write_text(json.dumps(jobs_payload), encoding="utf-8")
+
+    def _fake_score(
+        jobs: list[Any],
+        candidates: list[DesignedCandidateRecord],
+        results_dir: Path,
+        manifest: Any,
+        *,
+        targets_dir: Any = None,
+    ) -> tuple[list[EvaluatedCandidateRecord], list[AllConformerScoreRecord]]:
+        engines_seen = sorted({j.engine for j in jobs})
+        iptm = 0.91 if engines_seen == ["boltz2_xray"] else 0.87
+        rec = EvaluatedCandidateRecord(
+            candidate_id=candidates[0].candidate_id,
+            target_id="YLS",
+            Epitope="YLSGLNYLV",
+            V_alpha=candidates[0].V_alpha,
+            V_beta=candidates[0].V_beta,
+            CDR3_alpha=candidates[0].CDR3_alpha,
+            CDR3_beta=candidates[0].CDR3_beta,
+            J_alpha=candidates[0].J_alpha,
+            J_beta=candidates[0].J_beta,
+            design_conformer_id="YLS_MD0",
+            scaffold_id="YLS_MD0_9WC2",
+            target_iptm=iptm,
+            target_cdr3_pep_ipae=2.8,
+            wt_iptm=0.72,
+            wt_cdr3_pep_ipae=5.4,
+            delta_ipae_wt_minus_target=2.6,
+            delta_iptm_target_minus_wt=round(iptm - 0.72, 4),
+            decoy_max_iptm=0.35,
+            crossing_angle_deg=54.0,
+            incident_angle_deg=9.5,
+            canonical_polarity=True,
+            pep_contact_fraction=0.36,
+            pep_contacts=128,
+            pep_contacts_p4_p8=86,
+            hydrophobic_mhc=14,
+            contacts_hla_r65=12,
+            mhc_alpha1_fraction=0.51,
+            tcr_com_x_A=5.2,
+            tcr_com_z_A=24.1,
+            pep_hbonds=7,
+            cdr3b_hydrophobic_frac=0.18,
+            induced_fit_nearest_conformer="YLS_MD0",
+            induced_fit_pep_rmsd=0.45,
+            final_score=2.45,
+            Rank=None,
+        )
+        conf_row = AllConformerScoreRecord(
+            candidate_id="YLS_cand_1",
+            target_id="YLS",
+            eval_conformer_id="YLS_MD0",
+            is_wt=False,
+            eval_stage="cofold_induced_fit",
+            cofold_iptm=iptm,
+            cofold_cdr3_pep_ipae=2.8,
+            cofold_pep_rmsd_to_conformer=0.45,
+        )
+        return [rec], [conf_row]
+
+    monkeypatch.setattr(mod, "score_completed_jobs", _fake_score)
+
+    manifest_path = Path(__file__).resolve().parents[1] / "configs" / "tcr_design_manifest.json"
+    rc = mod.main(
+        [
+            "--mode",
+            "score",
+            "--manifest",
+            str(manifest_path),
+            "--candidates-csv",
+            str(cands_csv),
+            "--out-dir",
+            str(out_dir),
+            "--engines",
+            "boltz2_xray",
+            "boltz2_md",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "evaluated_candidates.csv").is_file()
+    assert (out_dir / "all_conformer_scores.csv").is_file()
+
+    per_eng_path = out_dir / "per_engine_evaluated.json"
+    assert per_eng_path.is_file()
+    per_eng = json.loads(per_eng_path.read_text(encoding="utf-8"))
+    assert set(per_eng.keys()) == {"boltz2_xray", "boltz2_md"}
+    assert per_eng["boltz2_xray"][0]["target_iptm"] == pytest.approx(0.91)
+    assert per_eng["boltz2_md"][0]["target_iptm"] == pytest.approx(0.87)
+    for key in (
+        "pep_contacts",
+        "pep_contacts_p4_p8",
+        "hydrophobic_mhc",
+        "contacts_hla_r65",
+        "mhc_alpha1_fraction",
+        "tcr_com_x_A",
+        "tcr_com_z_A",
+        "pep_hbonds",
+        "cdr3b_hydrophobic_frac",
+        "decoy_max_iptm",
+        "delta_ipae",
+        "delta_iptm",
+        "final_score",
+    ):
+        assert key in per_eng["boltz2_xray"][0]
+
+
+def test_runpod_ctl_wave_helpers_and_fail_fast_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import tarfile
+
+    ctl = _load_script_module("scripts/runpod_ctl.py", "runpod_ctl_testmod")
+
+    # 1. Shard plan covers every job disjointly across pods x GPUs.
+    jobs_raw = [
+        {"job_id": f"j{i}", "engine": "boltz2_xray" if i % 2 == 0 else "boltz2_md"}
+        for i in range(17)
+    ]
+    plan = ctl._compute_wave_shard_plan(jobs_raw, num_pods=2, gpu_count=2)
+    assert len(plan) == 2
+    assert plan[0]["shard_indices"] == [0, 1]
+    assert plan[1]["shard_indices"] == [2, 3]
+    assert sum(p["shard_total_jobs"] for p in plan) == 17
+    assert sum(p["shard_jobs_by_engine"].get("boltz2_xray", 0) for p in plan) == 9
+    assert sum(p["shard_jobs_by_engine"].get("boltz2_md", 0) for p in plan) == 8
+
+    # 2. Pod selection by index or pod_id.
+    wave_pods = [
+        {"pod_index": 0, "pod_id": "pod-aaa"},
+        {"pod_index": 1, "pod_id": "pod-bbb"},
+        {"pod_index": 2, "pod_id": "pod-ccc"},
+    ]
+    assert len(ctl._select_wave_pods(wave_pods, None)) == 3
+    assert [p["pod_id"] for p in ctl._select_wave_pods(wave_pods, "0,pod-ccc")] == [
+        "pod-aaa",
+        "pod-ccc",
+    ]
+    with pytest.raises(ValueError, match="matched no pods"):
+        ctl._select_wave_pods(wave_pods, "pod-missing")
+
+    # 3. Launcher script passes bash -n and respects msa: empty (omits --use-msa-server).
+    script_txt = ctl._build_pod_launcher_script(
+        pod_index=0,
+        shard_indices=[0, 1],
+        total_shards=4,
+        engines=["boltz2_xray"],
+        boltz_chunk_size=30,
+        seed=101,
+        diffusion_samples=1,
+        recycling_steps=3,
+        sampling_steps=200,
+        no_decoys=True,
+        use_msa_server=False,
+        groove_only=False,
+        has_msa_dir=False,
+        targets=["YLS", "AID"],
+    )
+    assert "--boltz-chunk-size 30" in script_txt
+    assert "--no-decoys" in script_txt
+    assert "--use-msa-server" not in script_txt
+    launcher_path = tmp_path / "launch_pod.sh"
+    launcher_path.write_text(script_txt, encoding="utf-8")
+    chk = subprocess.run(["bash", "-n", str(launcher_path)], capture_output=True, text=True)
+    assert chk.returncode == 0, chk.stderr
+
+    # 4. Run-inputs tarball rewrites local targets/msa paths to remote paths.
+    local_targets = tmp_path / "local_targets"
+    local_targets.mkdir()
+    prep_dir = tmp_path / "prep"
+    (prep_dir / "inputs" / "boltz2_xray").mkdir(parents=True)
+    (prep_dir / "cofold_jobs.json").write_text("[]", encoding="utf-8")
+    (prep_dir / "inputs" / "boltz2_xray" / "j0.yaml").write_text(
+        f"templates:\n  - cif: {local_targets.resolve()}/YLS_MD0.cif\n",
+        encoding="utf-8",
+    )
+    manifest_p = tmp_path / "manifest.json"
+    manifest_p.write_text("{}", encoding="utf-8")
+    cands_p = tmp_path / "cands.csv"
+    cands_p.write_text("candidate_id\n", encoding="utf-8")
+    in_tar = ctl._build_run_inputs_tarball(
+        manifest_path=manifest_p,
+        candidates_csv=cands_p,
+        prepared_dir=prep_dir,
+        dest_tar=tmp_path / "inputs.tar.gz",
+        local_targets_dir=local_targets,
+    )
+    with tarfile.open(in_tar, "r:gz") as tf:
+        yaml_member = tf.extractfile("inputs/boltz2_xray/j0.yaml")
+        assert yaml_member is not None
+        rewritten = yaml_member.read().decode("utf-8")
+        assert f"{ctl.REMOTE_TARGETS_DIR}/YLS_MD0.cif" in rewritten
+        assert str(local_targets.resolve()) not in rewritten
+
+    # 5. Scoring-results tarball keeps only cif/confidence/pae and honors exclusions.
+    res_dir = tmp_path / "results"
+    for jname in ("job_keep", "job_skip"):
+        jd = res_dir / "boltz2_xray" / jname
+        jd.mkdir(parents=True)
+        (jd / f"{jname}_model_0.cif").write_text("data_\n", encoding="utf-8")
+        (jd / f"confidence_{jname}_model_0.json").write_text("{}", encoding="utf-8")
+        (jd / f"pae_{jname}_model_0.npz").write_bytes(b"PK")
+        (jd / "plddt_ignored.npz").write_bytes(b"PK")
+    score_tar, n_files = ctl._build_scoring_results_tarball(
+        res_dir,
+        tmp_path / "score.tar.gz",
+        exclude_job_relpaths={"boltz2_xray/job_skip"},
+    )
+    assert n_files == 3
+    with tarfile.open(score_tar, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert names == {
+        "boltz2_xray/job_keep/job_keep_model_0.cif",
+        "boltz2_xray/job_keep/confidence_job_keep_model_0.json",
+        "boltz2_xray/job_keep/pae_job_keep_model_0.npz",
+    }
+
+    # 6. Atomic fail-fast cleanup in run_deploy_wave terminates already-deployed pods on error.
+    out_dir = tmp_path / "wave_out"
+    out_dir.mkdir()
+    (out_dir / "cofold_jobs.json").write_text(
+        json.dumps(
+            [
+                {"job_id": "j0", "engine": "boltz2_xray"},
+                {"job_id": "j1", "engine": "boltz2_xray"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    manifest_real = Path(__file__).resolve().parents[1] / "configs" / "tcr_design_manifest.json"
+
+    deployed_calls = 0
+    terminated: list[str] = []
+
+    def _fake_deploy_pod(**kwargs: Any) -> dict[str, Any]:
+        nonlocal deployed_calls
+        deployed_calls += 1
+        if deployed_calls == 1:
+            return {
+                "id": "pod-first-001",
+                "costPerHr": 0.4,
+                "_selected_gpu": "NVIDIA A40",
+                "_selected_cloud": "COMMUNITY",
+            }
+        raise RuntimeError("Simulated pod 2 capacity failure")
+
+    monkeypatch.setattr(ctl, "ensure_ssh_key", lambda p: (tmp_path / "id_test", "ssh-ed25519 AAAA"))
+    monkeypatch.setattr(ctl, "get_account_status", lambda: {"clientBalance": 49.0, "pods": []})
+    monkeypatch.setattr(ctl, "_build_repo_tarball", lambda p: p.write_bytes(b"") or p)
+    monkeypatch.setattr(ctl, "deploy_pod", _fake_deploy_pod)
+    monkeypatch.setattr(ctl, "terminate_pod", lambda pid: terminated.append(pid))
+
+    args = ctl.build_parser().parse_args(
+        [
+            "deploy-wave",
+            "--wave-name",
+            "failfast-test",
+            "--candidates-csv",
+            str(cands_p),
+            "--out-dir",
+            str(out_dir),
+            "--manifest",
+            str(manifest_real),
+            "--targets-dir",
+            str(local_targets),
+            "--engines",
+            "boltz2_xray",
+            "--num-pods",
+            "2",
+            "--gpu-count",
+            "1",
+        ]
+    )
+    with pytest.raises(RuntimeError, match="Simulated pod 2 capacity failure"):
+        ctl.run_deploy_wave(args)
+    assert terminated == ["pod-first-001"]

@@ -190,6 +190,9 @@ def run_contrastive_design_remote(
     smoke_test: bool = False,
     use_hermes: bool = True,
     use_olga: bool = True,
+    max_per_scaffold: int | None = 5,
+    margin_anchored: bool = True,
+    zero_proxy_weights: bool = True,
 ) -> dict[str, Any]:
     """Run contrastive CDR3 generation on a Modal L4 GPU and persist CSVs to `/runs`."""
     from matchmakers_tcr.pipelines.contrastive_design import (
@@ -262,7 +265,10 @@ def run_contrastive_design_remote(
         disallow_internal_cys=not allow_internal_cys,
         score_all_conformers=score_all_conformers,
         max_candidates_per_target=eff_max_per_target,
+        max_per_scaffold=max_per_scaffold,
         use_multistate_positive=use_multistate_positive,
+        margin_anchored=margin_anchored,
+        zero_proxy_weights=zero_proxy_weights,
     )
 
     scaffolds = read_records_csv(
@@ -324,6 +330,11 @@ def main(
     use_multistate_positive: bool = False,
     allow_internal_cys: bool = False,
     max_candidates_per_target: int = 0,
+    max_per_scaffold: int = 5,
+    margin_anchored: bool = True,
+    zero_proxy_weights: bool = True,
+    use_hermes: bool = True,
+    use_olga: bool = True,
     smoke_test: bool = False,
     local_out_dir: str = "",
 ) -> None:
@@ -347,6 +358,11 @@ def main(
         max_candidates_per_target=(
             max_candidates_per_target if max_candidates_per_target > 0 else None
         ),
+        max_per_scaffold=max_per_scaffold if max_per_scaffold > 0 else None,
+        margin_anchored=margin_anchored,
+        zero_proxy_weights=zero_proxy_weights,
+        use_hermes=use_hermes,
+        use_olga=use_olga,
         smoke_test=smoke_test,
     )
 
