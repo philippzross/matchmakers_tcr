@@ -230,7 +230,7 @@ def _build_pod_bootstrap_cmd(
             "then "
             "  echo '[remote] Installing Mol-1 stack (molence[cuda12]) via uv...'; "
             f"  uv pip install --python {mol1_py} --no-cache "
-            f"'{_MOL1_PKG_SPEC}' 'gemmi' 'numpy' 'pyyaml'; "
+            f"'{_MOL1_PKG_SPEC}' 'gemmi' 'numpy' 'pyyaml' 'ninja'; "
             f"  uv pip install --python {mol1_py} --no-cache '{_OPT_CORE_SPEC}' || true; "
             "fi; "
             f"uv pip install --python {mol1_py} --no-deps -e {REMOTE_REPO_DIR}; "
@@ -246,6 +246,15 @@ def _build_pod_bootstrap_cmd(
             + "fi; "
             f"command -v mol >/dev/null 2>&1 || "
             f"{{ echo 'mol CLI missing in {mol1_bin}' >&2; exit 1; }}; "
+            f"if {mol1_py} -c 'from mol.model.layer_norm.layer_norm import "
+            f"_fast_layer_norm_extension; _fast_layer_norm_extension()'; then "
+            f"  echo '[remote] mol1 fast_layer_norm OK'; "
+            f"  rm -f {REMOTE_MOL1_ROOT}/env.sh; "
+            "else "
+            "  echo '[remote] mol1 fast_layer_norm unavailable; "
+            "falling back to LAYERNORM_TYPE=torch'; "
+            f"  echo 'export LAYERNORM_TYPE=torch' > {REMOTE_MOL1_ROOT}/env.sh; "
+            "fi; "
             f'{mol1_py} -c "import mol, gemmi, numpy, torch; '
             "assert torch.cuda.is_available(), 'CUDA unavailable'; "
             "print('[remote] mol1 OK torch=' + torch.__version__ + "
@@ -351,6 +360,7 @@ def _build_pod_launcher_script(
             f'export PATH="{REMOTE_VENV_MOL1}/bin:$PATH"',
             f"export MOL_ROOT_DIR={REMOTE_MOL1_ROOT}",
             f"export TORCH_EXTENSIONS_DIR={REMOTE_MOL1_ROOT}/torch_extensions",
+            f'if [ -f {REMOTE_MOL1_ROOT}/env.sh ]; then source {REMOTE_MOL1_ROOT}/env.sh; fi',
         ]
     else:
         py_exec = "python3"

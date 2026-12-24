@@ -7047,6 +7047,9 @@ def test_mol1_bootstrap_cmd_and_launcher_script(tmp_path: Path) -> None:
     assert f"TORCH_EXTENSIONS_DIR={REMOTE_MOL1_ROOT}/torch_extensions" in boot_mol1
     assert "common.tar.gz" in boot_mol1
     assert "mol-1-base.pt" in boot_mol1
+    assert "'ninja'" in boot_mol1
+    assert "_fast_layer_norm_extension" in boot_mol1
+    assert "LAYERNORM_TYPE=torch" in boot_mol1
     assert "import mol, gemmi, numpy, torch" in boot_mol1
     assert "'boltz==2.2.1'" not in boot_mol1
     assert "'protenix'" not in boot_mol1
@@ -7090,6 +7093,7 @@ def test_mol1_bootstrap_cmd_and_launcher_script(tmp_path: Path) -> None:
     assert f"{REMOTE_VENV_MOL1}/bin/python" in launcher
     assert f"export MOL_ROOT_DIR={REMOTE_MOL1_ROOT}" in launcher
     assert f"export TORCH_EXTENSIONS_DIR={REMOTE_MOL1_ROOT}/torch_extensions" in launcher
+    assert f"source {REMOTE_MOL1_ROOT}/env.sh" in launcher
     assert f"--mol1-root {REMOTE_MOL1_ROOT}" in launcher
     assert "--mol1-cycles 16" in launcher
     assert "--mol1-samples 3" in launcher
