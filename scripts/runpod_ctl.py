@@ -25,12 +25,14 @@ from matchmakers_tcr.cloud import (  # noqa: E402, F401
     GRAPHQL_URL,
     REMOTE_BASE_DIR,
     REMOTE_BOLTZ_CACHE,
+    REMOTE_MOL1_ROOT,
     REMOTE_MSA_DIR,
     REMOTE_PROTENIX_ROOT,
     REMOTE_REPO_DIR,
     REMOTE_RUN_DIR,
     REMOTE_TARGETS_DIR,
     REMOTE_VENV_DIR,
+    REMOTE_VENV_MOL1,
     REPO_TAR_EXCLUDES,
     RUNPOD_GRAPHQL_URL,
     CloudHooks,
@@ -163,6 +165,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_dep.add_argument("--template-matrix", action="store_true")
     p_dep.add_argument("--template-top-k", type=int, default=20)
     p_dep.add_argument("--boltz-chunk-size", type=int, default=30, help="YAMLs per boltz call.")
+    p_dep.add_argument("--mol1-cycles", type=int, default=20, help="Mol-1 recycling steps (-c).")
+    p_dep.add_argument("--mol1-samples", type=int, default=5, help="Mol-1 diffusion samples (-e).")
+    p_dep.add_argument(
+        "--mol1-diffusion-chunk-size",
+        type=int,
+        default=5,
+        help="Mol-1 sample_diffusion_chunk_size.",
+    )
+    p_dep.add_argument("--mol1-trimul-kernel", default="auto", help="Mol-1 --trimul_kernel.")
+    p_dep.add_argument("--mol1-triatt-kernel", default="auto", help="Mol-1 --triatt_kernel.")
+    p_dep.add_argument(
+        "--mol1-chunk-size", type=int, default=10, help="Jobs per `mol pred` batch call."
+    )
     p_dep.add_argument("--seed", type=int, default=101)
     p_dep.add_argument("--diffusion-samples", type=int, default=1)
     p_dep.add_argument("--recycling-steps", type=int, default=3)
@@ -207,7 +222,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--score-on-pod", action="store_true")
     p_pull.add_argument("--score-per-pod", action="store_true")
     p_pull.add_argument("--rank-export-on-pod", action="store_true")
-    p_pull.add_argument("--terminate", action="store_true")
+    p_pull.add_argument("--terminate", action="store_true", default=False)
+    p_pull.add_argument("--no-terminate", action="store_false", dest="terminate")
     p_pull.add_argument("--force-terminate", action="store_true")
     p_pull.add_argument("--ssh-timeout", type=float, default=300.0)
     p_pull.add_argument("--ssh-key", default=None)

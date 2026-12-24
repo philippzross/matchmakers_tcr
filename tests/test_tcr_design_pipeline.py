@@ -7020,4 +7020,528 @@ def test_score_completed_jobs_mol1_nested_predictions_and_isolation(
     assert ev_mixed[0].protenix_delta_ipae is None
 
 
+# ---------------------------------------------------------------------------
+# Mol-1 Independent Verification Plan (Step 2)
+# ---------------------------------------------------------------------------
 
+
+def test_mol1_bootstrap_cmd_and_launcher_script(tmp_path: Path) -> None:
+    import subprocess
+
+    from matchmakers_tcr.cloud import (
+        REMOTE_MOL1_ROOT,
+        REMOTE_VENV_MOL1,
+        _build_pod_bootstrap_cmd,
+        _build_pod_launcher_script,
+    )
+
+    boot_mol1 = _build_pod_bootstrap_cmd(engines=["mol1"])
+    assert f"uv venv {REMOTE_VENV_MOL1} --python 3.12" in boot_mol1
+    assert "molence[cuda12] @ git+https://github.com/molence/Mol-1.git" in boot_mol1
+    assert "opt_core @ git+https://github.com/anthropics/uplifting-biomolecular-modeling.git" in (
+        boot_mol1
+    )
+    assert "|| true" in boot_mol1
+    assert "--no-deps -e /workspace/matchmakers_tcr" in boot_mol1
+    assert f"MOL_ROOT_DIR={REMOTE_MOL1_ROOT}" in boot_mol1
+    assert f"TORCH_EXTENSIONS_DIR={REMOTE_MOL1_ROOT}/torch_extensions" in boot_mol1
+    assert "common.tar.gz" in boot_mol1
+    assert "mol-1-base.pt" in boot_mol1
+    assert "import mol, gemmi, numpy, torch" in boot_mol1
+    assert "'boltz==2.2.1'" not in boot_mol1
+    assert "'protenix'" not in boot_mol1
+
+    boot_sh = tmp_path / "boot_mol1.sh"
+    boot_sh.write_text("#!/usr/bin/env bash\n" + boot_mol1 + "\n", encoding="utf-8")
+    chk_boot = subprocess.run(["bash", "-n", str(boot_sh)], capture_output=True, text=True)
+    assert chk_boot.returncode == 0, chk_boot.stderr
+
+    boot_mixed = _build_pod_bootstrap_cmd(engines=["boltz2_xray", "mol1"])
+    assert "'boltz==2.2.1'" in boot_mixed
+    assert "molence[cuda12]" in boot_mixed
+    boot_mixed_sh = tmp_path / "boot_mixed.sh"
+    boot_mixed_sh.write_text("#!/usr/bin/env bash\n" + boot_mixed + "\n", encoding="utf-8")
+    chk_mixed = subprocess.run(["bash", "-n", str(boot_mixed_sh)], capture_output=True, text=True)
+    assert chk_mixed.returncode == 0, chk_mixed.stderr
+
+    launcher = _build_pod_launcher_script(
+        pod_index=0,
+        shard_indices=[0, 1],
+        total_shards=2,
+        engines=["mol1"],
+        boltz_chunk_size=30,
+        seed=101,
+        diffusion_samples=1,
+        recycling_steps=3,
+        sampling_steps=200,
+        no_decoys=False,
+        use_msa_server=False,
+        groove_only=False,
+        has_msa_dir=True,
+        targets=["YLS"],
+        mol1_cycles=16,
+        mol1_samples=3,
+        mol1_diffusion_chunk_size=2,
+        mol1_trimul_kernel="cuequivariance",
+        mol1_triatt_kernel="torch",
+        mol1_chunk_size=8,
+    )
+    assert f'export PATH="{REMOTE_VENV_MOL1}/bin:$PATH"' in launcher
+    assert f"{REMOTE_VENV_MOL1}/bin/python" in launcher
+    assert f"export MOL_ROOT_DIR={REMOTE_MOL1_ROOT}" in launcher
+    assert f"export TORCH_EXTENSIONS_DIR={REMOTE_MOL1_ROOT}/torch_extensions" in launcher
+    assert f"--mol1-root {REMOTE_MOL1_ROOT}" in launcher
+    assert "--mol1-cycles 16" in launcher
+    assert "--mol1-samples 3" in launcher
+    assert "--mol1-diffusion-chunk-size 2" in launcher
+    assert "--mol1-trimul-kernel cuequivariance" in launcher
+    assert "--mol1-triatt-kernel torch" in launcher
+    assert "--mol1-chunk-size 8" in launcher
+    launcher_sh = tmp_path / "launch_mol1.sh"
+    launcher_sh.write_text(launcher, encoding="utf-8")
+    chk_launch = subprocess.run(["bash", "-n", str(launcher_sh)], capture_output=True, text=True)
+    assert chk_launch.returncode == 0, chk_launch.stderr
+
+
+def test_mol1_run_inputs_tarball_rewrites_msa_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+
+    from matchmakers_tcr.cloud import REMOTE_MSA_DIR, REMOTE_RUN_DIR, _build_run_inputs_tarball
+
+    local_msa = tmp_path / "msas"
+    local_msa.mkdir()
+    prep_dir = tmp_path / "prep"
+    mol1_dir = prep_dir / "inputs" / "mol1"
+    mol1_dir.mkdir(parents=True)
+    (prep_dir / "cofold_jobs.json").write_text("[]", encoding="utf-8")
+
+    abs_payload = json.dumps(
+        [
+            {
+                "name": "j0__target__mol1",
+                "sequences": [
+                    {
+                        "proteinChain": {
+                            "id": "A",
+                            "unpairedMsaPath": f"{local_msa.resolve()}/heavy_unpaired.a3m",
+                            "pairedMsaPath": f"{local_msa.resolve()}/heavy_paired.a3m",
+                        }
+                    },
+                    {
+                        "proteinChain": {
+                            "id": "C",
+                            "unpairedMsaPath": "prep/inputs/peptide_a3m/YLSGLNYLV.a3m",
+                            "pairedMsaPath": "prep/inputs/peptide_a3m/YLSGLNYLV.a3m",
+                        }
+                    },
+                ],
+            }
+        ]
+    )
+    (mol1_dir / "j0__target__mol1.json").write_text(abs_payload, encoding="utf-8")
+    (prep_dir / "inputs" / "mol1_batch.json").write_text(abs_payload, encoding="utf-8")
+
+    manifest_p = tmp_path / "manifest.json"
+    manifest_p.write_text("{}", encoding="utf-8")
+    cands_p = tmp_path / "cands.csv"
+    cands_p.write_text("candidate_id\n", encoding="utf-8")
+
+    # Use relative local_msa_dir and prepared_dir to verify no double-rewrite.
+    monkeypatch.chdir(tmp_path)
+    in_tar = _build_run_inputs_tarball(
+        manifest_path=manifest_p,
+        candidates_csv=cands_p,
+        prepared_dir=Path("prep"),
+        dest_tar=tmp_path / "mol1_inputs.tar.gz",
+        local_msa_dir=Path("msas"),
+    )
+    with tarfile.open(in_tar, "r:gz") as tf:
+        for arc in ("inputs/mol1/j0__target__mol1.json", "inputs/mol1_batch.json"):
+            member = tf.extractfile(arc)
+            assert member is not None
+            rewritten = member.read().decode("utf-8")
+            assert f"{REMOTE_MSA_DIR}/heavy_unpaired.a3m" in rewritten
+            assert f"{REMOTE_MSA_DIR}/heavy_paired.a3m" in rewritten
+            assert f"{REMOTE_RUN_DIR}/inputs/peptide_a3m/YLSGLNYLV.a3m" in rewritten
+            assert str(local_msa.resolve()) not in rewritten
+            assert f"{REMOTE_MSA_DIR}//{REMOTE_MSA_DIR}" not in rewritten
+            assert "/workspace//workspace" not in rewritten
+
+
+def test_community_cloud_never_escalates_to_secure_and_supports_public_ip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from matchmakers_tcr.cloud import CloudHooks, deploy_pod, run_deploy_wave
+    from matchmakers_tcr.cloud import runpod_api as rp_api
+
+    # 1. deploy_pod strictly uses COMMUNITY and sets supportPublicIp=True.
+    gql_inputs: list[dict[str, Any]] = []
+
+    def _fake_gql(_q: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert variables is not None
+        inp = variables["input"]
+        gql_inputs.append(inp)
+        return {
+            "podFindAndDeployOnDemand": {
+                "id": f"pod-comm-{len(gql_inputs)}",
+                "costPerHr": 0.34,
+                "desiredStatus": "RUNNING",
+            }
+        }
+
+    monkeypatch.setattr(rp_api, "graphql_request", _fake_gql)
+    pod = deploy_pod(
+        name="mol1-comm",
+        gpu_types=("NVIDIA A40", "NVIDIA GeForce RTX 4090"),
+        cloud_type="COMMUNITY",
+        ssh_pub_key="ssh-ed25519 AAAA",
+    )
+    assert pod["_selected_cloud"] == "COMMUNITY"
+    assert gql_inputs[0]["cloudType"] == "COMMUNITY"
+    assert gql_inputs[0]["supportPublicIp"] is True
+
+    # 2. run_deploy_wave with --cloud COMMUNITY stays on COMMUNITY across all retries.
+    out_dir = tmp_path / "wave_comm"
+    out_dir.mkdir()
+    targets_dir = tmp_path / "targets"
+    targets_dir.mkdir()
+    cands_csv = tmp_path / "cands.csv"
+    cands_csv.write_text("candidate_id\n", encoding="utf-8")
+    (out_dir / "cofold_jobs.json").write_text(
+        json.dumps([{"job_id": "j0__target__mol1", "engine": "mol1"}]),
+        encoding="utf-8",
+    )
+    manifest_real = Path(__file__).resolve().parents[1] / "configs" / "tcr_design_manifest.json"
+
+    deploy_clouds: list[str] = []
+    terminated: list[str] = []
+
+    def _fake_deploy(**kwargs: Any) -> dict[str, Any]:
+        deploy_clouds.append(kwargs["cloud_type"])
+        return {
+            "id": f"pod-{len(deploy_clouds)}",
+            "costPerHr": 0.35,
+            "_selected_cloud": "COMMUNITY",
+            "_selected_gpu": kwargs["gpu_types"][0],
+        }
+
+    def _fake_wait_ssh(pid: str, _key: Path, **_kw: Any) -> tuple[str, int, dict[str, Any]]:
+        if pid in ("pod-1", "pod-2"):
+            raise TimeoutError(f"{pid} runtime=null")
+        return "10.0.0.3", 22003, {"id": pid}
+
+    hooks = CloudHooks(
+        ensure_ssh_key=lambda p: (Path(p), "ssh-ed25519 AAAA"),
+        get_account_status=lambda: {"clientBalance": 25.0, "pods": []},
+        deploy_pod=_fake_deploy,
+        terminate_pod=lambda pid: terminated.append(pid),
+        wait_for_pod_ssh=_fake_wait_ssh,
+        ssh_exec_capture=lambda *_a, **_kw: subprocess.CompletedProcess(
+            [], returncode=0, stdout="LAUNCHED_PID=321\n", stderr=""
+        ),
+        ssh_push_tar_file=lambda *_a, **_kw: None,
+        ssh_push_text=lambda *_a, **_kw: None,
+        build_repo_tarball=lambda p: p.write_bytes(b"") or p,
+    )
+    args = SimpleNamespace(
+        wave_name="comm-pin",
+        candidates_csv=str(cands_csv),
+        out_dir=str(out_dir),
+        wave_state=None,
+        manifest=str(manifest_real),
+        targets_dir=str(targets_dir),
+        msa_dir=None,
+        prepared_dir=None,
+        force_prepare=False,
+        engines=["mol1"],
+        targets=None,
+        max_candidates_per_target=None,
+        no_decoys=True,
+        groove_only=False,
+        use_msa_server=False,
+        template_matrix=False,
+        template_top_k=20,
+        boltz_chunk_size=30,
+        mol1_cycles=20,
+        mol1_samples=5,
+        mol1_diffusion_chunk_size=5,
+        mol1_trimul_kernel="auto",
+        mol1_triatt_kernel="auto",
+        mol1_chunk_size=10,
+        seed=101,
+        diffusion_samples=1,
+        recycling_steps=3,
+        sampling_steps=200,
+        num_pods=1,
+        gpu_count=1,
+        gpu="NVIDIA GeForce RTX 4090,NVIDIA A40",
+        cloud="COMMUNITY",
+        image="runpod/pytorch:test",
+        container_disk_gb=50,
+        volume_gb=50,
+        min_vcpu=4,
+        min_mem_gb=16,
+        volume_id="",
+        ssh_key=str(tmp_path / "id_runpod"),
+        ssh_timeout=10.0,
+        runtime_null_timeout=5.0,
+        bootstrap_timeout=30.0,
+        pod_retries=2,
+        skip_bootstrap=True,
+        detached_bootstrap=False,
+        dry_run=False,
+    )
+    assert run_deploy_wave(args, hooks=hooks) == 0
+    assert deploy_clouds == ["COMMUNITY", "COMMUNITY", "COMMUNITY"]
+    assert terminated == ["pod-1", "pod-2"]
+
+
+def test_run_cofold_screen_mol1_chunked_dry_run_exec_and_prune(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+    import types
+
+    mod = _load_script_module("scripts/run_cofold_screen.py", "run_cofold_screen_mol1_mod")
+    out_dir = tmp_path / "run_mol1"
+    inputs_dir = out_dir / "inputs" / "mol1"
+    inputs_dir.mkdir(parents=True)
+
+    jobs_payload = []
+    for i in range(3):
+        jid = f"m1_{i:02d}__target__mol1"
+        inp = inputs_dir / f"{jid}.json"
+        inp.write_text(json.dumps([{"name": jid, "sequences": []}]), encoding="utf-8")
+        jobs_payload.append(
+            {
+                "job_id": jid,
+                "candidate_id": f"m1_{i:02d}",
+                "target_id": "YLS",
+                "condition": "target",
+                "conformer_id": "YLS_MD0",
+                "is_wt": False,
+                "peptide": "YLSGLNYLV",
+                "engine": "mol1",
+                "method": None,
+                "groove_only": False,
+                "include_b2m": True,
+                "template_cif_path": None,
+                "input_path": str(inp),
+                "cdr3_alpha_range": [90, 102],
+                "cdr3_beta_range": [92, 105],
+                "chain_lengths": {"A": 275, "B": 99, "C": 9, "D": 115, "E": 116},
+            }
+        )
+    (out_dir / "cofold_jobs.json").write_text(json.dumps(jobs_payload), encoding="utf-8")
+
+    # 1. Dry-run builds expected `mol pred` command with -c 20 -e 5 chunk size 5.
+    rc = mod.main(
+        [
+            "--mode",
+            "run-local",
+            "--out-dir",
+            str(out_dir),
+            "--engines",
+            "mol1",
+            "--mol1-chunk-size",
+            "2",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["n_mol1_chunks"] == 2
+    assert payload["mol1_chunk_size"] == 2
+    assert payload["mol1_cycles"] == 20
+    assert payload["mol1_samples"] == 5
+    planned = payload["planned_mol1_chunks"]
+    assert len(planned) == 2
+    cmd0 = planned[0]["cmd"]
+    assert cmd0[:2] == ["mol", "pred"]
+    assert cmd0[cmd0.index("-c") + 1] == "20"
+    assert cmd0[cmd0.index("-e") + 1] == "5"
+    assert cmd0[cmd0.index("--infer_setting.sample_diffusion_chunk_size") + 1] == "5"
+    assert cmd0[cmd0.index("--enable_tf32") + 1] == "true"
+
+    # 2. Execution extracts PAE NPZ, flattens artifacts, prunes full_data_sample_*.json.
+    extracted_calls: list[tuple[Path, Path]] = []
+    seen_envs: list[dict[str, str]] = []
+
+    def _fake_extract(src: Path, dst: Path) -> Path:
+        extracted_calls.append((Path(src), Path(dst)))
+        Path(dst).write_bytes(b"NPZDATA")
+        return Path(dst)
+
+    def _fake_subproc_run(cmd: list[str], **kwargs: Any) -> Any:
+        seen_envs.append(dict(kwargs.get("env") or {}))
+        in_json = Path(cmd[cmd.index("-i") + 1])
+        chunk_out = Path(cmd[cmd.index("-o") + 1])
+        seed = cmd[cmd.index("-s") + 1]
+        batch = json.loads(in_json.read_text(encoding="utf-8"))
+        for obj in batch:
+            jid = obj["name"]
+            pdir = chunk_out / jid / f"seed_{seed}" / "predictions"
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / f"{jid}_sample_0.cif").write_text("data_m1\n", encoding="utf-8")
+            (pdir / f"{jid}_summary_confidence_sample_0.json").write_text(
+                '{"iptm": 0.88}', encoding="utf-8"
+            )
+            (pdir / f"{jid}_full_data_sample_0.json").write_text(
+                '{"token_pair_pae": [[1.0]]}', encoding="utf-8"
+            )
+            (pdir / f"{jid}_full_data_sample_1.json").write_text(
+                '{"token_pair_pae": [[1.2]]}', encoding="utf-8"
+            )
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(mod, "extract_protenix_pae_to_npz", _fake_extract)
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_run)
+
+    rc_exec = mod.main(
+        [
+            "--mode",
+            "run-local",
+            "--out-dir",
+            str(out_dir),
+            "--engines",
+            "mol1",
+            "--mol1-root",
+            "/tmp/fake_mol1",
+            "--mol1-chunk-size",
+            "2",
+            "--no-mol1-tf32",
+        ]
+    )
+    assert rc_exec == 0
+    exec_out = json.loads(capsys.readouterr().out)
+    assert exec_out["completed"] == 3
+    assert len(extracted_calls) == 3
+    assert seen_envs[0]["MOL_ROOT_DIR"] == "/tmp/fake_mol1"
+    for i in range(3):
+        jid = f"m1_{i:02d}__target__mol1"
+        res_dir = out_dir / "results" / "mol1" / jid
+        assert (res_dir / f"{jid}_sample_0.cif").is_file()
+        assert (res_dir / f"{jid}_summary_confidence_sample_0.json").is_file()
+        assert (res_dir / f"pae_{jid}.npz").is_file()
+        assert not list(res_dir.glob("*full_data_sample_*.json"))
+        assert (out_dir / "checkpoints" / "mol1" / f"{jid}.done.json").is_file()
+
+    # 3. Resume skips all 3 already-completed jobs (even if checkpoint JSONs are removed).
+    for ck in (out_dir / "checkpoints" / "mol1").glob("*.done.json"):
+        ck.unlink()
+    seen_envs.clear()
+    rc_resume = mod.main(
+        [
+            "--mode",
+            "run-local",
+            "--out-dir",
+            str(out_dir),
+            "--engines",
+            "mol1",
+            "--mol1-chunk-size",
+            "2",
+        ]
+    )
+    assert rc_resume == 0
+    resume_out = json.loads(capsys.readouterr().out)
+    assert resume_out["completed"] == 0
+    assert resume_out["skipped_cached"] == 3
+    assert seen_envs == []
+
+
+def test_mol1_poll_wave_counts_sample0_cifs_and_runpod_ctl_flags(
+    tmp_path: Path,
+) -> None:
+    import shlex
+    import subprocess
+    import sys
+
+    from matchmakers_tcr.cloud import _probe_pod_status
+
+    ctl = _load_script_module("scripts/runpod_ctl.py", "runpod_ctl_mol1_testmod")
+
+    # 1. Verify CLI forwards mol1 flags and pull-wave accepts --no-terminate.
+    p_args = ctl.build_parser().parse_args(
+        [
+            "deploy-wave",
+            "--candidates-csv",
+            "c.csv",
+            "--out-dir",
+            "out",
+            "--engines",
+            "mol1",
+            "--cloud",
+            "COMMUNITY",
+            "--mol1-cycles",
+            "12",
+            "--mol1-samples",
+            "3",
+            "--mol1-diffusion-chunk-size",
+            "2",
+            "--mol1-trimul-kernel",
+            "torch",
+            "--mol1-triatt-kernel",
+            "cuequivariance",
+            "--mol1-chunk-size",
+            "6",
+        ]
+    )
+    assert p_args.cloud == "COMMUNITY"
+    assert p_args.mol1_cycles == 12
+    assert p_args.mol1_samples == 3
+    assert p_args.mol1_diffusion_chunk_size == 2
+    assert p_args.mol1_trimul_kernel == "torch"
+    assert p_args.mol1_triatt_kernel == "cuequivariance"
+    assert p_args.mol1_chunk_size == 6
+
+    pull_args = ctl.build_parser().parse_args(
+        ["pull-wave", "--wave-state", "ws.json", "--no-terminate"]
+    )
+    assert pull_args.terminate is False
+
+    # 2. Execute the actual probe python script emitted by _probe_pod_status on a temp dir.
+    run_dir = tmp_path / "remote_run"
+    (run_dir / "checkpoints" / "mol1").mkdir(parents=True)
+    (run_dir / "checkpoints" / "mol1" / "j0__target__mol1.done.json").write_text("{}", "utf-8")
+    j0_dir = run_dir / "results" / "mol1" / "j0__target__mol1"
+    j0_dir.mkdir(parents=True)
+    (j0_dir / "j0__target__mol1_sample_0.cif").write_text("data_\n", "utf-8")
+    j1_dir = run_dir / "results" / "mol1" / "j1__target__mol1"
+    j1_dir.mkdir(parents=True)
+    (j1_dir / "j1__target__mol1_sample_0.cif").write_text("data_\n", "utf-8")
+
+    def _local_exec_capture(
+        _host: str, _port: int, _key: Path, command: str, **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        parts = shlex.split(command)
+        return subprocess.run(
+            [sys.executable, "-c", parts[2]], capture_output=True, text=True, check=False
+        )
+
+    report = _probe_pod_status(
+        {
+            "pod_index": 0,
+            "pod_id": "pod-m1",
+            "host": "127.0.0.1",
+            "port": 22,
+            "shard_total_jobs": 2,
+        },
+        live_gql_pod={"id": "pod-m1", "desiredStatus": "RUNNING", "costPerHr": 0.35},
+        engines=["mol1"],
+        remote_run_dir=str(run_dir),
+        key_path=tmp_path / "id_test",
+        tail_lines=5,
+        ssh_timeout=10.0,
+        ssh_exec_capture_fn=_local_exec_capture,
+    )
+    assert report["ssh_ok"] is True
+    # j0 counted once (ckpt + cif) and j1 counted once (cif only) => 2 total.
+    assert report["completed_by_engine"]["mol1"] == 2
+    assert report["completed_jobs"] == 2

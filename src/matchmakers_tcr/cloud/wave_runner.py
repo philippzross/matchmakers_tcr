@@ -31,12 +31,14 @@ from matchmakers_tcr.cloud.runpod_api import (
 )
 from matchmakers_tcr.cloud.ssh_transport import (
     REMOTE_BOLTZ_CACHE,
+    REMOTE_MOL1_ROOT,
     REMOTE_MSA_DIR,
     REMOTE_PROTENIX_ROOT,
     REMOTE_REPO_DIR,
     REMOTE_RUN_DIR,
     REMOTE_TARGETS_DIR,
     REMOTE_VENV_DIR,
+    REMOTE_VENV_MOL1,
     _build_dir_tarball,
     _build_repo_tarball,
     _build_run_inputs_tarball,
@@ -88,82 +90,171 @@ def build_yls_pmhc_boltz2_yaml() -> str:
     )
 
 
+_MOL1_COMMON_URL = "https://mol-1-release.oss-cn-shanghai.aliyuncs.com/common.tar.gz"
+_MOL1_CKPT_URL = "https://mol-1-release.oss-cn-shanghai.aliyuncs.com/checkpoint/mol-1-base.pt"
+_MOL1_PKG_SPEC = "molence[cuda12] @ git+https://github.com/molence/Mol-1.git"
+_OPT_CORE_SPEC = (
+    "opt_core @ git+https://github.com/anthropics/uplifting-biomolecular-modeling.git"
+    "@f4f62fa6592ae4938d49b1757bea0cfeff9f468e#subdirectory=common/opt_core"
+)
+
+
+def _download_if_missing_cmd(url: str, dest: str, py_bin: str, label: str) -> str:
+    """Shell snippet that downloads `url` to `dest` via curl, wget, or Python urllib."""
+    return (
+        f"echo '[remote] Downloading {label}...'; "
+        "if command -v curl >/dev/null 2>&1; then "
+        f"  curl -fSL -C - -o {dest} {url}; "
+        "elif command -v wget >/dev/null 2>&1; then "
+        f"  wget -c -O {dest} {url}; "
+        "else "
+        f'  {py_bin} -c "import urllib.request; '
+        f"urllib.request.urlretrieve('{url}', '{dest}')\"; "
+        "fi; "
+    )
+
+
 def _build_pod_bootstrap_cmd(
     *,
     install_protenix: bool = False,
+    install_mol1: bool = False,
     engines: Sequence[str] | None = None,
 ) -> str:
     """Return shell command that installs the verified co-fold stack via uv (with pip fallback).
 
     Preserves `uv` fast install and `assert torch.cuda.is_available()`. Pass
     `install_protenix=True` or `engines` containing a Protenix engine name to also
-    install `protenix` alongside `gemmi`, `numpy`, and `pyyaml`.
+    install `protenix` alongside `gemmi`, `numpy`, and `pyyaml`. Pass `install_mol1=True`
+    or `engines` containing `"mol1"` to bootstrap an isolated Python 3.12 venv at
+    `/workspace/mol1_venv` (since Mol-1 requires Python >=3.12,<3.14).
     """
     eng_lower = [str(e).lower() for e in (engines or ())]
     need_protenix = install_protenix or any("protenix" in e for e in eng_lower)
-    need_boltz = (not eng_lower) or any("boltz" in e for e in eng_lower) or (not need_protenix)
-
-    pkg_list: list[str] = ["'torch==2.7.1'"]
-    import_mods: list[str] = ["torch"]
-    if need_boltz:
-        pkg_list.extend(
-            [
-                "'boltz==2.2.1'",
-                "'cuequivariance-ops-cu12==0.8.1'",
-                "'cuequivariance-ops-torch-cu12==0.8.1'",
-                "'cuequivariance-torch==0.8.1'",
-            ]
-        )
-        import_mods.extend(["boltz", "cuequivariance_ops_torch"])
-    if need_protenix:
-        pkg_list.append("'protenix'")
-        import_mods.append("protenix")
-    pkg_list.extend(["'gemmi'", "'numpy'", "'pyyaml'"])
-    import_mods.extend(["gemmi", "numpy", "yaml"])
-
-    pkgs = " ".join(pkg_list)
-    imports_csv = ", ".join(import_mods)
-    stack_label = (
-        "Boltz-2 + Protenix"
-        if (need_boltz and need_protenix)
-        else ("Protenix" if need_protenix else "Boltz-2")
+    need_mol1 = install_mol1 or any("mol1" in e for e in eng_lower)
+    need_boltz = (
+        (not eng_lower and not need_mol1)
+        or any("boltz" in e for e in eng_lower)
+        or (not need_protenix and not need_mol1)
     )
-    venv_py = f"{REMOTE_VENV_DIR}/bin/python"
-    return (
-        "set -euo pipefail; "
+
+    parts: list[str] = [
+        "set -euo pipefail; ",
         f"mkdir -p {REMOTE_BOLTZ_CACHE} {REMOTE_PROTENIX_ROOT} "
-        f"{REMOTE_RUN_DIR}/results {REMOTE_RUN_DIR}/checkpoints; "
-        f"if [ ! -d {REMOTE_VENV_DIR} ]; then python3 -m venv {REMOTE_VENV_DIR}; fi; "
-        f"source {REMOTE_VENV_DIR}/bin/activate; "
-        f'if ! python3 -c "import {imports_csv}; '
-        "assert hasattr(torch.jit, 'script')\" 2>/dev/null; then "
-        "  if ! command -v uv >/dev/null 2>&1; then "
-        "    python3 -m pip install -q --no-cache-dir uv || true; "
-        "  fi; "
-        "  INSTALLED=0; "
-        "  if command -v uv >/dev/null 2>&1; then "
-        f"    echo '[remote] Installing verified {stack_label} stack via uv...'; "
-        f"    uv pip uninstall --python {venv_py} torchvision torchaudio >/dev/null 2>&1 || true; "
-        f"    if uv pip install --python {venv_py} --no-cache {pkgs}; then "
-        "      INSTALLED=1; "
-        "    else "
-        "      echo '[remote] uv install failed; falling back to pip...'; "
-        "    fi; "
-        "  fi; "
-        '  if [ "$INSTALLED" -eq 0 ]; then '
-        "    python3 -m pip install -q --upgrade pip; "
-        "    python3 -m pip uninstall -y torchvision torchaudio >/dev/null 2>&1 || true; "
-        f"    python3 -m pip install -q --no-cache-dir {pkgs}; "
-        "  fi; "
-        "fi; "
-        f"python3 -m pip install -q --no-deps -e {REMOTE_REPO_DIR}; "
-        f'python3 -c "import {imports_csv}; '
-        "assert torch.cuda.is_available(), 'CUDA unavailable'; "
-        "print('[remote] stack OK torch=' + torch.__version__ + "
-        "' cuda=' + str(torch.cuda.is_available()) + "
-        "' gpus=' + str(torch.cuda.device_count()) + "
-        "' gemmi=' + gemmi.__version__)\""
-    )
+        f"{REMOTE_RUN_DIR}/results {REMOTE_RUN_DIR}/checkpoints; ",
+    ]
+
+    if need_boltz or need_protenix:
+        pkg_list: list[str] = ["'torch==2.7.1'"]
+        import_mods: list[str] = ["torch"]
+        if need_boltz:
+            pkg_list.extend(
+                [
+                    "'boltz==2.2.1'",
+                    "'cuequivariance-ops-cu12==0.8.1'",
+                    "'cuequivariance-ops-torch-cu12==0.8.1'",
+                    "'cuequivariance-torch==0.8.1'",
+                ]
+            )
+            import_mods.extend(["boltz", "cuequivariance_ops_torch"])
+        if need_protenix:
+            pkg_list.append("'protenix'")
+            import_mods.append("protenix")
+        pkg_list.extend(["'gemmi'", "'numpy'", "'pyyaml'"])
+        import_mods.extend(["gemmi", "numpy", "yaml"])
+
+        pkgs = " ".join(pkg_list)
+        imports_csv = ", ".join(import_mods)
+        stack_label = (
+            "Boltz-2 + Protenix"
+            if (need_boltz and need_protenix)
+            else ("Protenix" if need_protenix else "Boltz-2")
+        )
+        venv_py = f"{REMOTE_VENV_DIR}/bin/python"
+        parts.append(
+            f"if [ ! -d {REMOTE_VENV_DIR} ]; then python3 -m venv {REMOTE_VENV_DIR}; fi; "
+            f"source {REMOTE_VENV_DIR}/bin/activate; "
+            f'if ! python3 -c "import {imports_csv}; '
+            "assert hasattr(torch.jit, 'script')\" 2>/dev/null; then "
+            "  if ! command -v uv >/dev/null 2>&1; then "
+            "    python3 -m pip install -q --no-cache-dir uv || true; "
+            "  fi; "
+            "  INSTALLED=0; "
+            "  if command -v uv >/dev/null 2>&1; then "
+            f"    echo '[remote] Installing verified {stack_label} stack via uv...'; "
+            f"    uv pip uninstall --python {venv_py} torchvision torchaudio "
+            ">/dev/null 2>&1 || true; "
+            f"    if uv pip install --python {venv_py} --no-cache {pkgs}; then "
+            "      INSTALLED=1; "
+            "    else "
+            "      echo '[remote] uv install failed; falling back to pip...'; "
+            "    fi; "
+            "  fi; "
+            '  if [ "$INSTALLED" -eq 0 ]; then '
+            "    python3 -m pip install -q --upgrade pip; "
+            "    python3 -m pip uninstall -y torchvision torchaudio >/dev/null 2>&1 || true; "
+            f"    python3 -m pip install -q --no-cache-dir {pkgs}; "
+            "  fi; "
+            "fi; "
+            f"python3 -m pip install -q --no-deps -e {REMOTE_REPO_DIR}; "
+            f'python3 -c "import {imports_csv}; '
+            "assert torch.cuda.is_available(), 'CUDA unavailable'; "
+            "print('[remote] stack OK torch=' + torch.__version__ + "
+            "' cuda=' + str(torch.cuda.is_available()) + "
+            "' gpus=' + str(torch.cuda.device_count()) + "
+            "' gemmi=' + gemmi.__version__)\""
+        )
+
+    if need_mol1:
+        mol1_py = f"{REMOTE_VENV_MOL1}/bin/python"
+        mol1_bin = f"{REMOTE_VENV_MOL1}/bin"
+        mol1_common_cif = f"{REMOTE_MOL1_ROOT}/common/components.cif"
+        mol1_common_tar = f"{REMOTE_MOL1_ROOT}/common.tar.gz"
+        mol1_ckpt = f"{REMOTE_MOL1_ROOT}/checkpoint/mol-1-base.pt"
+        mol1_torch_ext = f"{REMOTE_MOL1_ROOT}/torch_extensions"
+        if need_boltz or need_protenix:
+            parts.append("; ")
+        parts.append(
+            f"mkdir -p {REMOTE_MOL1_ROOT}/common {REMOTE_MOL1_ROOT}/checkpoint {mol1_torch_ext}; "
+            f"export MOL_ROOT_DIR={REMOTE_MOL1_ROOT}; "
+            f"export TORCH_EXTENSIONS_DIR={mol1_torch_ext}; "
+            "if ! command -v uv >/dev/null 2>&1; then "
+            "  python3 -m pip install -q --no-cache-dir uv; "
+            "fi; "
+            f"if [ ! -x {mol1_py} ]; then "
+            f"  echo '[remote] Creating isolated Python 3.12 venv at {REMOTE_VENV_MOL1}...'; "
+            f"  uv venv {REMOTE_VENV_MOL1} --python 3.12; "
+            "fi; "
+            f'export PATH="{mol1_bin}:$PATH"; '
+            f'if ! (command -v mol >/dev/null 2>&1 && {mol1_py} -c '
+            '"import mol, gemmi, numpy, torch; assert torch.cuda.is_available()" 2>/dev/null); '
+            "then "
+            "  echo '[remote] Installing Mol-1 stack (molence[cuda12]) via uv...'; "
+            f"  uv pip install --python {mol1_py} --no-cache "
+            f"'{_MOL1_PKG_SPEC}' 'gemmi' 'numpy' 'pyyaml'; "
+            f"  uv pip install --python {mol1_py} --no-cache '{_OPT_CORE_SPEC}' || true; "
+            "fi; "
+            f"uv pip install --python {mol1_py} --no-deps -e {REMOTE_REPO_DIR}; "
+            f"if [ ! -f {mol1_common_cif} ]; then "
+            + _download_if_missing_cmd(
+                _MOL1_COMMON_URL, mol1_common_tar, mol1_py, "Mol-1 common.tar.gz"
+            )
+            + f"  tar -xzf {mol1_common_tar} -C {REMOTE_MOL1_ROOT}; "
+            f"  rm -f {mol1_common_tar}; "
+            "fi; "
+            f"if [ ! -f {mol1_ckpt} ]; then "
+            + _download_if_missing_cmd(_MOL1_CKPT_URL, mol1_ckpt, mol1_py, "Mol-1 mol-1-base.pt")
+            + "fi; "
+            f"command -v mol >/dev/null 2>&1 || "
+            f"{{ echo 'mol CLI missing in {mol1_bin}' >&2; exit 1; }}; "
+            f'{mol1_py} -c "import mol, gemmi, numpy, torch; '
+            "assert torch.cuda.is_available(), 'CUDA unavailable'; "
+            "print('[remote] mol1 OK torch=' + torch.__version__ + "
+            "' cuda=' + str(torch.cuda.is_available()) + "
+            "' gpus=' + str(torch.cuda.device_count()) + "
+            "' gemmi=' + gemmi.__version__)\""
+        )
+
+    return "".join(parts)
 
 
 def _build_pod_launcher_script(
@@ -183,8 +274,15 @@ def _build_pod_launcher_script(
     has_msa_dir: bool,
     targets: list[str] | None,
     bootstrap_cmd: str | None = None,
+    mol1_cycles: int = 20,
+    mol1_samples: int = 5,
+    mol1_diffusion_chunk_size: int = 5,
+    mol1_trimul_kernel: str = "auto",
+    mol1_triatt_kernel: str = "auto",
+    mol1_chunk_size: int = 10,
 ) -> str:
     """Build `/workspace/run/launch_pod.sh` to execute all local GPU shards detached via nohup."""
+    has_mol1 = any("mol1" in str(e).lower() for e in engines)
     extra_flags: list[str] = []
     if no_decoys:
         extra_flags.append("--no-decoys")
@@ -194,6 +292,25 @@ def _build_pod_launcher_script(
         extra_flags.append("--groove-only")
     if has_msa_dir:
         extra_flags.extend(["--msa-dir", REMOTE_MSA_DIR])
+    if has_mol1:
+        extra_flags.extend(
+            [
+                "--mol1-root",
+                REMOTE_MOL1_ROOT,
+                "--mol1-cycles",
+                str(mol1_cycles),
+                "--mol1-samples",
+                str(mol1_samples),
+                "--mol1-diffusion-chunk-size",
+                str(mol1_diffusion_chunk_size),
+                "--mol1-trimul-kernel",
+                str(mol1_trimul_kernel),
+                "--mol1-triatt-kernel",
+                str(mol1_triatt_kernel),
+                "--mol1-chunk-size",
+                str(mol1_chunk_size),
+            ]
+        )
     if targets:
         extra_flags.append("--targets")
         extra_flags.extend(targets)
@@ -228,9 +345,19 @@ def _build_pod_launcher_script(
                 "fi",
             ]
         )
+    if has_mol1:
+        py_exec = f"{REMOTE_VENV_MOL1}/bin/python"
+        env_setup_lines = [
+            f'export PATH="{REMOTE_VENV_MOL1}/bin:$PATH"',
+            f"export MOL_ROOT_DIR={REMOTE_MOL1_ROOT}",
+            f"export TORCH_EXTENSIONS_DIR={REMOTE_MOL1_ROOT}/torch_extensions",
+        ]
+    else:
+        py_exec = "python3"
+        env_setup_lines = [f"source {REMOTE_VENV_DIR}/bin/activate"]
     lines.extend(
         [
-            f"source {REMOTE_VENV_DIR}/bin/activate",
+            *env_setup_lines,
             f"export BOLTZ_CACHE={REMOTE_BOLTZ_CACHE}",
             f"export PROTENIX_ROOT_DIR={REMOTE_PROTENIX_ROOT}",
             f"export MATCHMAKERS_REF_DIR={REMOTE_REPO_DIR}/data/reference",
@@ -246,7 +373,7 @@ def _build_pod_launcher_script(
             '  echo "[launch_pod] launching GPU=${local_gpu} shard=${s_idx}/'
             + str(total_shards)
             + ' -> ${s_log}"',
-            '  CUDA_VISIBLE_DEVICES="${local_gpu}" python3 '
+            f'  CUDA_VISIBLE_DEVICES="${{local_gpu}}" {py_exec} '
             f"{REMOTE_REPO_DIR}/scripts/run_cofold_screen.py "
             "--mode run-local "
             f"--manifest {REMOTE_RUN_DIR}/tcr_design_manifest.json "
@@ -474,10 +601,19 @@ def _probe_pod_status(
             "by_eng = {}",
             "for e in engines:",
             "    p = os.path.join(run_dir, 'checkpoints', e)",
-            "    by_eng[e] = (",
-            "        len([f for f in os.listdir(p) if f.endswith('.done.json')])",
-            "        if os.path.isdir(p) else 0",
+            "    done_ids = (",
+            "        {f[:-10] for f in os.listdir(p) if f.endswith('.done.json')}",
+            "        if os.path.isdir(p) else set()",
             "    )",
+            "    if e == 'mol1':",
+            "        rp = os.path.join(run_dir, 'results', e)",
+            "        if os.path.isdir(rp):",
+            "            for jid in os.listdir(rp):",
+            "                jp = os.path.join(rp, jid)",
+            "                has_cif = glob.glob(os.path.join(jp, '*sample_0.cif'))",
+            "                if os.path.isdir(jp) and has_cif:",
+            "                    done_ids.add(jid)",
+            "    by_eng[e] = len(done_ids)",
             "procs = 0",
             "if shutil.which('pgrep'):",
             "    pg = subprocess.run(",
@@ -709,6 +845,14 @@ def run_deploy_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None
         raise ValueError("--num-pods and --gpu-count must both be >= 1.")
     if args.boltz_chunk_size < 1:
         raise ValueError("--boltz-chunk-size must be >= 1.")
+    mol1_cycles = int(getattr(args, "mol1_cycles", 20))
+    mol1_samples = int(getattr(args, "mol1_samples", 5))
+    mol1_diffusion_chunk_size = int(getattr(args, "mol1_diffusion_chunk_size", 5))
+    mol1_trimul_kernel = str(getattr(args, "mol1_trimul_kernel", "auto"))
+    mol1_triatt_kernel = str(getattr(args, "mol1_triatt_kernel", "auto"))
+    mol1_chunk_size = int(getattr(args, "mol1_chunk_size", 10))
+    if mol1_chunk_size < 1:
+        raise ValueError("--mol1-chunk-size must be >= 1.")
 
     manifest_path = Path(args.manifest)
     candidates_csv = Path(args.candidates_csv)
@@ -789,6 +933,12 @@ def run_deploy_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None
             groove_only=args.groove_only,
             has_msa_dir=msa_dir is not None,
             targets=args.targets,
+            mol1_cycles=mol1_cycles,
+            mol1_samples=mol1_samples,
+            mol1_diffusion_chunk_size=mol1_diffusion_chunk_size,
+            mol1_trimul_kernel=mol1_trimul_kernel,
+            mol1_triatt_kernel=mol1_triatt_kernel,
+            mol1_chunk_size=mol1_chunk_size,
         )
         dry_summary = {
             "mode": "deploy-wave",
@@ -801,6 +951,12 @@ def run_deploy_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None
             "msa_dir": str(msa_dir) if msa_dir else None,
             "engines": list(args.engines),
             "boltz_chunk_size": args.boltz_chunk_size,
+            "mol1_cycles": mol1_cycles,
+            "mol1_samples": mol1_samples,
+            "mol1_diffusion_chunk_size": mol1_diffusion_chunk_size,
+            "mol1_trimul_kernel": mol1_trimul_kernel,
+            "mol1_triatt_kernel": mol1_triatt_kernel,
+            "mol1_chunk_size": mol1_chunk_size,
             "no_decoys": args.no_decoys,
             "use_msa_server": args.use_msa_server,
             "num_pods": args.num_pods,
@@ -987,6 +1143,12 @@ def run_deploy_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None
                                 if (detached_bootstrap and not args.skip_bootstrap)
                                 else None
                             ),
+                            mol1_cycles=mol1_cycles,
+                            mol1_samples=mol1_samples,
+                            mol1_diffusion_chunk_size=mol1_diffusion_chunk_size,
+                            mol1_trimul_kernel=mol1_trimul_kernel,
+                            mol1_triatt_kernel=mol1_triatt_kernel,
+                            mol1_chunk_size=mol1_chunk_size,
                         )
                         launcher_remote = f"{REMOTE_RUN_DIR}/launch_pod.sh"
                         h.ssh_push_text(host, port, key_path, launcher_script, launcher_remote)
@@ -1158,6 +1320,12 @@ def run_deploy_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None
                 "use_msa_server": bool(args.use_msa_server),
                 "groove_only": bool(args.groove_only),
                 "boltz_chunk_size": int(args.boltz_chunk_size),
+                "mol1_cycles": mol1_cycles,
+                "mol1_samples": mol1_samples,
+                "mol1_diffusion_chunk_size": mol1_diffusion_chunk_size,
+                "mol1_trimul_kernel": mol1_trimul_kernel,
+                "mol1_triatt_kernel": mol1_triatt_kernel,
+                "mol1_chunk_size": mol1_chunk_size,
                 "seed": int(args.seed),
                 "diffusion_samples": int(args.diffusion_samples),
                 "recycling_steps": int(args.recycling_steps),
@@ -1171,6 +1339,8 @@ def run_deploy_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None
                 "remote_run_dir": REMOTE_RUN_DIR,
                 "remote_targets_dir": REMOTE_TARGETS_DIR,
                 "remote_venv_dir": REMOTE_VENV_DIR,
+                "remote_venv_mol1": REMOTE_VENV_MOL1,
+                "remote_mol1_root": REMOTE_MOL1_ROOT,
                 "ssh_key": str(key_path),
                 "pods": pod_records,
             }
@@ -1307,7 +1477,18 @@ def run_pull_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None) 
     remote_repo_dir = str(state.get("remote_repo_dir") or REMOTE_REPO_DIR)
     remote_targets_dir = str(state.get("remote_targets_dir") or REMOTE_TARGETS_DIR)
     remote_venv_dir = str(state.get("remote_venv_dir") or REMOTE_VENV_DIR)
+    remote_venv_mol1 = str(state.get("remote_venv_mol1") or REMOTE_VENV_MOL1)
+    remote_mol1_root = str(state.get("remote_mol1_root") or REMOTE_MOL1_ROOT)
     engines = list(state.get("engines") or ["boltz2_xray", "boltz2_md"])
+    has_mol1 = any("mol1" in str(e).lower() for e in engines)
+    score_venv_dir = remote_venv_mol1 if has_mol1 else remote_venv_dir
+    score_env_prefix = (
+        f"export PATH={shlex.quote(score_venv_dir + '/bin')}:$PATH; "
+        f"export MOL_ROOT_DIR={shlex.quote(remote_mol1_root)}; "
+        if has_mol1
+        else f"source {score_venv_dir}/bin/activate; "
+    )
+    score_py = f"{score_venv_dir}/bin/python" if has_mol1 else "python3"
     targets = state.get("targets")
 
     selected_pods = _select_wave_pods(list(state.get("pods") or []), args.pods)
@@ -1357,8 +1538,8 @@ def run_pull_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None) 
                     " --targets " + " ".join(shlex.quote(t) for t in targets) if targets else ""
                 )
                 per_pod_score_cmd = (
-                    f"set -euo pipefail; source {remote_venv_dir}/bin/activate; "
-                    f"python3 {remote_repo_dir}/scripts/run_cofold_screen.py "
+                    f"set -euo pipefail; {score_env_prefix}"
+                    f"{score_py} {remote_repo_dir}/scripts/run_cofold_screen.py "
                     "--mode score "
                     f"--manifest {remote_run_dir}/tcr_design_manifest.json "
                     f"--candidates-csv {remote_run_dir}/designed_candidates.csv "
@@ -1482,8 +1663,8 @@ def run_pull_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None) 
             eng_str = " ".join(shlex.quote(e) for e in engines)
             tgt_str = " --targets " + " ".join(shlex.quote(t) for t in targets) if targets else ""
             score_cmd = (
-                f"set -euo pipefail; source {remote_venv_dir}/bin/activate; "
-                f"python3 {remote_repo_dir}/scripts/run_cofold_screen.py "
+                f"set -euo pipefail; {score_env_prefix}"
+                f"{score_py} {remote_repo_dir}/scripts/run_cofold_screen.py "
                 "--mode score "
                 f"--manifest {remote_run_dir}/tcr_design_manifest.json "
                 f"--candidates-csv {remote_run_dir}/designed_candidates.csv "
@@ -1492,7 +1673,7 @@ def run_pull_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None) 
                 f"--engines {eng_str}{tgt_str}"
             )
             print(
-                f"[runpod_ctl] Running unified --mode score inside .venv "
+                f"[runpod_ctl] Running unified --mode score inside {score_venv_dir} "
                 f"on pod {sp_idx} ({sp_id})...",
                 file=sys.stderr,
                 flush=True,
@@ -1507,8 +1688,8 @@ def run_pull_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None) 
             ]
             if args.rank_export_on_pod:
                 rank_cmd = (
-                    f"set -euo pipefail; source {remote_venv_dir}/bin/activate; "
-                    f"python3 {remote_repo_dir}/scripts/run_cofold_screen.py "
+                    f"set -euo pipefail; {score_env_prefix}"
+                    f"{score_py} {remote_repo_dir}/scripts/run_cofold_screen.py "
                     "--mode rank-export "
                     f"--manifest {remote_run_dir}/tcr_design_manifest.json "
                     f"--out-dir {remote_run_dir} "
@@ -1581,11 +1762,21 @@ def run_pull_wave(args: argparse.Namespace, *, hooks: CloudHooks | None = None) 
     state["last_pulled_at_utc"] = _utc_now_iso()
     _write_json_atomic(state_path, state)
 
-    local_ckpts = sum(
-        len(list((out_dir / "checkpoints" / eng).glob("*.done.json")))
-        for eng in engines
-        if (out_dir / "checkpoints" / eng).is_dir()
-    )
+    local_ckpts = 0
+    for eng in engines:
+        ckpt_dir = out_dir / "checkpoints" / eng
+        done_ids = (
+            {p.name[: -len(".done.json")] for p in ckpt_dir.glob("*.done.json")}
+            if ckpt_dir.is_dir()
+            else set()
+        )
+        if eng == "mol1":
+            mol1_res_dir = out_dir / "results" / "mol1"
+            if mol1_res_dir.is_dir():
+                for jd in mol1_res_dir.iterdir():
+                    if jd.is_dir() and any(jd.glob("*sample_0.cif")):
+                        done_ids.add(jd.name)
+        local_ckpts += len(done_ids)
     summary = {
         "mode": "pull-wave",
         "wave_name": state.get("wave_name"),

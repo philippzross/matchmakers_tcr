@@ -32,6 +32,7 @@ from matchmakers_tcr.pipelines.cofold_screen import (  # noqa: E402
     CofoldJobSpec,
     MultiEngineScoringConfig,
     build_boltz2_cli_command,
+    build_mol1_cli_command,
     build_protenix_cli_command,
     build_v_gene_msa_cache_plan,
     export_validated_submission,
@@ -502,6 +503,232 @@ def _run_protenix_chunked(
     return summaries, done_count, chunk_plans
 
 
+def _run_mol1_chunked(
+    engine_jobs: Sequence[CofoldJobSpec],
+    out_dir: Path,
+    *,
+    shard_index: int,
+    num_shards: int,
+    total_shard_jobs: int,
+    completed_so_far: int,
+    chunk_size: int,
+    mol1_root: str | None,
+    seed: int,
+    mol1_cycles: int,
+    mol1_samples: int,
+    mol1_diffusion_chunk_size: int,
+    mol1_trimul_kernel: str,
+    mol1_triatt_kernel: str,
+    mol1_enable_tf32: bool,
+    mol1_keep_full_json: bool,
+    allow_unsafe_single_seq: bool,
+    dry_run: bool,
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Run pending Mol-1 jobs in batched JSON chunks to amortize model weight loading."""
+    if chunk_size < 1:
+        raise ValueError(f"mol1_chunk_size must be >= 1, got {chunk_size}")
+
+    summaries: list[dict[str, Any]] = []
+    chunk_plans: list[dict[str, Any]] = []
+    pending: list[CofoldJobSpec] = []
+    done_count = completed_so_far
+
+    for job in engine_jobs:
+        if _is_job_completed(job, out_dir, backfill_ckpt=not dry_run):
+            summaries.append({"job_id": job.job_id, "engine": "mol1", "status": "skipped_cached"})
+            done_count += 1
+        else:
+            pending.append(job)
+
+    if not pending:
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine=mol1 "
+            f"all {len(engine_jobs)} jobs already cached ({done_count}/{total_shard_jobs})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return summaries, done_count, chunk_plans
+
+    env = os.environ.copy()
+    effective_root = mol1_root or env.get("MOL_ROOT_DIR")
+    if effective_root:
+        env["MOL_ROOT_DIR"] = effective_root
+        env.setdefault("TORCH_EXTENSIONS_DIR", str(Path(effective_root) / "torch_extensions"))
+    env["PYTHONUNBUFFERED"] = "1"
+
+    n_chunks = (len(pending) + chunk_size - 1) // chunk_size
+    for chunk_idx in range(n_chunks):
+        chunk_jobs = pending[chunk_idx * chunk_size : (chunk_idx + 1) * chunk_size]
+        chunk_root = out_dir / "tmp" / "mol1" / f"shard_{shard_index}" / f"chunk_{chunk_idx:04d}"
+        chunk_batch_json = chunk_root / "inputs.json"
+        chunk_out_dir = chunk_root / "out"
+
+        cmd = build_mol1_cli_command(
+            chunk_batch_json,
+            chunk_out_dir,
+            seeds=(seed,),
+            n_cycle=mol1_cycles,
+            n_sample=mol1_samples,
+            dtype="bf16",
+            use_msa=True,
+            use_template=False,
+            need_atom_confidence=True,
+            trimul_kernel=mol1_trimul_kernel,
+            triatt_kernel=mol1_triatt_kernel,
+            enable_tf32=mol1_enable_tf32,
+            sample_diffusion_chunk_size=mol1_diffusion_chunk_size,
+            allow_unsafe_single_seq=allow_unsafe_single_seq,
+        )
+        chunk_plans.append(
+            {
+                "engine": "mol1",
+                "chunk_index": chunk_idx,
+                "n_jobs": len(chunk_jobs),
+                "first_job_id": chunk_jobs[0].job_id,
+                "last_job_id": chunk_jobs[-1].job_id,
+                "cmd": cmd,
+            }
+        )
+
+        if dry_run:
+            for job in chunk_jobs:
+                summaries.append(
+                    {
+                        "job_id": job.job_id,
+                        "engine": "mol1",
+                        "status": "dry_run",
+                        "chunk_index": chunk_idx,
+                    }
+                )
+            continue
+
+        shutil.rmtree(chunk_root, ignore_errors=True)
+        chunk_root.mkdir(parents=True, exist_ok=True)
+        chunk_out_dir.mkdir(parents=True, exist_ok=True)
+
+        batch_objs: list[dict[str, Any]] = []
+        for job in chunk_jobs:
+            src_json = _resolve_job_input_path(job, out_dir)
+            if not src_json.is_file():
+                raise FileNotFoundError(f"Missing Mol-1 input JSON for {job.job_id}: {src_json}")
+            loaded = json.loads(src_json.read_text(encoding="utf-8"))
+            job_obj = loaded[0] if isinstance(loaded, list) else loaded
+            batch_objs.append(job_obj)
+        chunk_batch_json.write_text(json.dumps(batch_objs, indent=2), encoding="utf-8")
+
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine=mol1 "
+            f"starting chunk {chunk_idx + 1}/{n_chunks} ({len(chunk_jobs)} jobs) | "
+            f"progress={done_count}/{total_shard_jobs}",
+            file=sys.stderr,
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        proc = subprocess.run(cmd, env=env, stdout=sys.stderr, stderr=sys.stderr, text=True)
+        chunk_elapsed = round(time.perf_counter() - t0, 2)
+
+        copied_in_chunk = 0
+        missing_jobs: list[str] = []
+        per_job_elapsed = round(chunk_elapsed / max(1, len(chunk_jobs)), 2)
+        for job in chunk_jobs:
+            pred_dir = chunk_out_dir / job.job_id / f"seed_{seed}" / "predictions"
+            if not pred_dir.is_dir():
+                matches = list(chunk_out_dir.rglob(f"{job.job_id}*sample_0.cif"))
+                if matches:
+                    pred_dir = matches[0].parent
+            cifs0 = sorted(pred_dir.glob("*sample_0.cif")) if pred_dir.is_dir() else []
+            if not cifs0:
+                missing_jobs.append(job.job_id)
+                continue
+
+            job_results_dir = out_dir / "results" / "mol1" / job.job_id
+            job_results_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cifs0[0], job_results_dir / f"{job.job_id}_sample_0.cif")
+            for cif in sorted(pred_dir.glob("*sample_*.cif")):
+                if cif == cifs0[0]:
+                    continue
+                shutil.copy2(cif, job_results_dir / cif.name)
+
+            confs0 = sorted(pred_dir.glob("*summary_confidence_sample_0.json"))
+            if confs0:
+                shutil.copy2(
+                    confs0[0],
+                    job_results_dir / f"{job.job_id}_summary_confidence_sample_0.json",
+                )
+            for conf in sorted(pred_dir.glob("*summary_confidence_sample_*.json")):
+                if confs0 and conf == confs0[0]:
+                    continue
+                shutil.copy2(conf, job_results_dir / conf.name)
+
+            full0 = sorted(pred_dir.glob("*full_data_sample_0.json"))
+            pae_npz_path = job_results_dir / f"pae_{job.job_id}.npz"
+            pae_npz_written = False
+            if full0:
+                extracted = extract_protenix_pae_to_npz(full0[0], pae_npz_path)
+                pae_npz_written = (
+                    extracted is not None
+                    and Path(extracted).is_file()
+                    and Path(extracted).stat().st_size > 0
+                )
+
+            if mol1_keep_full_json:
+                for fj in sorted(pred_dir.glob("*full_data_sample_*.json")):
+                    shutil.copy2(fj, job_results_dir / fj.name)
+            elif pae_npz_written:
+                for fj in sorted(pred_dir.glob("*full_data_sample_*.json")):
+                    fj.unlink(missing_ok=True)
+            elif full0:
+                print(
+                    f"[run_cofold_screen] WARNING: Mol-1 PAE extraction failed for {job.job_id}; "
+                    "retaining full_data_sample_0.json",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                shutil.copy2(full0[0], job_results_dir / f"{job.job_id}_full_data_sample_0.json")
+
+            ckpt_file = out_dir / "checkpoints" / "mol1" / f"{job.job_id}.done.json"
+            ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+            meta = {
+                "job_id": job.job_id,
+                "engine": "mol1",
+                "status": "completed",
+                "elapsed_sec": per_job_elapsed,
+                "chunk_elapsed_sec": chunk_elapsed,
+                "chunk_size": len(chunk_jobs),
+                "n_cycles": mol1_cycles,
+                "n_samples": mol1_samples,
+                "pae_npz": pae_npz_written,
+                "seed": seed,
+            }
+            ckpt_file.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            summaries.append(meta)
+            copied_in_chunk += 1
+            done_count += 1
+
+        shutil.rmtree(chunk_root, ignore_errors=True)
+
+        print(
+            f"[run_cofold_screen] shard={shard_index}/{num_shards} engine=mol1 "
+            f"finished chunk {chunk_idx + 1}/{n_chunks}: {copied_in_chunk}/{len(chunk_jobs)} "
+            f"copied in {chunk_elapsed:.1f}s | progress={done_count}/{total_shard_jobs}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Mol-1 chunk {chunk_idx + 1}/{n_chunks} failed "
+                f"(rc={proc.returncode}; salvaged {copied_in_chunk}/{len(chunk_jobs)} jobs)."
+            )
+        if missing_jobs:
+            raise FileNotFoundError(
+                f"Mol-1 chunk {chunk_idx + 1}/{n_chunks} produced no sample_0 CIF for "
+                f"{len(missing_jobs)}/{len(chunk_jobs)} jobs: {missing_jobs[:5]}"
+            )
+
+    return summaries, done_count, chunk_plans
+
+
 def _run_job_local(
     job: CofoldJobSpec,
     out_dir: Path,
@@ -516,6 +743,14 @@ def _run_job_local(
     sampling_steps: int,
     use_msa_server: bool,
     allow_unsafe_single_seq: bool = False,
+    mol1_root: str | None = None,
+    mol1_cycles: int = 20,
+    mol1_samples: int = 5,
+    mol1_diffusion_chunk_size: int = 5,
+    mol1_trimul_kernel: str = "auto",
+    mol1_triatt_kernel: str = "auto",
+    mol1_enable_tf32: bool = True,
+    mol1_keep_full_json: bool = False,
     dry_run: bool,
 ) -> dict[str, Any]:
     if _is_job_completed(job, out_dir, backfill_ckpt=not dry_run):
@@ -541,6 +776,29 @@ def _run_job_local(
         )
         env = os.environ.copy()
         env["BOLTZ_CACHE"] = boltz_cache
+        env["PYTHONUNBUFFERED"] = "1"
+    elif job.engine == "mol1":
+        cmd = build_mol1_cli_command(
+            input_path,
+            tmp_dir,
+            seeds=(seed,),
+            n_cycle=mol1_cycles,
+            n_sample=mol1_samples,
+            dtype="bf16",
+            use_msa=True,
+            use_template=False,
+            need_atom_confidence=True,
+            trimul_kernel=mol1_trimul_kernel,
+            triatt_kernel=mol1_triatt_kernel,
+            enable_tf32=mol1_enable_tf32,
+            sample_diffusion_chunk_size=mol1_diffusion_chunk_size,
+            allow_unsafe_single_seq=allow_unsafe_single_seq,
+        )
+        env = os.environ.copy()
+        effective_root = mol1_root or env.get("MOL_ROOT_DIR")
+        if effective_root:
+            env["MOL_ROOT_DIR"] = effective_root
+            env.setdefault("TORCH_EXTENSIONS_DIR", str(Path(effective_root) / "torch_extensions"))
         env["PYTHONUNBUFFERED"] = "1"
     else:
         cmd = build_protenix_cli_command(
@@ -586,6 +844,49 @@ def _run_job_local(
         for artifact in pred_dirs[0].iterdir():
             if artifact.is_file():
                 shutil.copy2(artifact, job_results_dir / artifact.name)
+    elif job.engine == "mol1":
+        pred_dirs = list(tmp_dir.glob(f"{job.job_id}/seed_{seed}/predictions"))
+        if not pred_dirs:
+            pred_dirs = list(tmp_dir.glob("*/seed_*/predictions"))
+        if not pred_dirs:
+            raise FileNotFoundError(f"No Mol-1 prediction dir found under {tmp_dir}")
+        pred_dir = pred_dirs[0]
+        cifs0 = sorted(pred_dir.glob("*sample_0.cif"))
+        if cifs0:
+            shutil.copy2(cifs0[0], job_results_dir / f"{job.job_id}_sample_0.cif")
+        for cif in sorted(pred_dir.glob("*sample_*.cif")):
+            if cifs0 and cif == cifs0[0]:
+                continue
+            shutil.copy2(cif, job_results_dir / cif.name)
+        confs0 = sorted(pred_dir.glob("*summary_confidence_sample_0.json"))
+        if confs0:
+            shutil.copy2(
+                confs0[0],
+                job_results_dir / f"{job.job_id}_summary_confidence_sample_0.json",
+            )
+        for conf in sorted(pred_dir.glob("*summary_confidence_sample_*.json")):
+            if confs0 and conf == confs0[0]:
+                continue
+            shutil.copy2(conf, job_results_dir / conf.name)
+        full0 = sorted(pred_dir.glob("*full_data_sample_0.json"))
+        pae_npz_written = False
+        if full0:
+            extracted = extract_protenix_pae_to_npz(
+                full0[0], job_results_dir / f"pae_{job.job_id}.npz"
+            )
+            pae_npz_written = (
+                extracted is not None
+                and Path(extracted).is_file()
+                and Path(extracted).stat().st_size > 0
+            )
+        if mol1_keep_full_json:
+            for fj in sorted(pred_dir.glob("*full_data_sample_*.json")):
+                shutil.copy2(fj, job_results_dir / fj.name)
+        elif pae_npz_written:
+            for fj in sorted(pred_dir.glob("*full_data_sample_*.json")):
+                fj.unlink(missing_ok=True)
+        elif full0:
+            shutil.copy2(full0[0], job_results_dir / f"{job.job_id}_full_data_sample_0.json")
     else:
         pred_dirs = list(tmp_dir.glob(f"{job.job_id}/seed_{seed}/predictions"))
         if not pred_dirs:
@@ -728,6 +1029,71 @@ def build_parser() -> argparse.ArgumentParser:
             "Override the fail-fast safety guard that blocks non-ESM Protenix checkpoints "
             "without MSAs."
         ),
+    )
+    parser.add_argument(
+        "--mol1-root",
+        default=None,
+        help="Mol-1 data/weights root directory (defaults to $MOL_ROOT_DIR).",
+    )
+    parser.add_argument(
+        "--mol1-cycles",
+        type=int,
+        default=20,
+        help="Number of recycling cycles (`-c`) for Mol-1.",
+    )
+    parser.add_argument(
+        "--mol1-samples",
+        type=int,
+        default=5,
+        help="Number of diffusion samples (`-e`) per Mol-1 job.",
+    )
+    parser.add_argument(
+        "--mol1-diffusion-chunk-size",
+        type=int,
+        default=5,
+        help="Mol-1 `--infer_setting.sample_diffusion_chunk_size` value.",
+    )
+    parser.add_argument(
+        "--mol1-trimul-kernel",
+        default="auto",
+        help="Mol-1 `--trimul_kernel` backend (e.g. auto, cuequivariance, torch).",
+    )
+    parser.add_argument(
+        "--mol1-triatt-kernel",
+        default="auto",
+        help="Mol-1 `--triatt_kernel` backend (e.g. auto, cuequivariance, torch).",
+    )
+    parser.add_argument(
+        "--mol1-chunk-size",
+        type=int,
+        default=10,
+        help="Number of pending Mol-1 jobs batched per `mol pred` call during run-local.",
+    )
+    parser.add_argument(
+        "--mol1-enable-tf32",
+        dest="mol1_enable_tf32",
+        action="store_true",
+        default=True,
+        help="Enable TF32 matmuls for Mol-1 inference (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-mol1-tf32",
+        dest="mol1_enable_tf32",
+        action="store_false",
+        help="Disable TF32 matmuls for Mol-1 inference.",
+    )
+    parser.add_argument(
+        "--mol1-keep-full-json",
+        action="store_true",
+        help=(
+            "Retain bulky Mol-1 `full_data_sample_*.json` files after extracting "
+            "`pae_<job_id>.npz` (default: delete once NPZ is verified)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-unsafe-mol1-single-seq",
+        action="store_true",
+        help="Override the fail-fast safety guard that blocks Mol-1 without MSAs.",
     )
     parser.add_argument(
         "--build-msa-cache",
@@ -980,6 +1346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             use_msa_server=args.use_msa_server,
             protenix_model=args.protenix_model,
             allow_unsafe_protenix_single_seq=args.allow_unsafe_protenix_single_seq,
+            allow_unsafe_mol1_single_seq=args.allow_unsafe_mol1_single_seq,
         )
         if args.write_msa_plan:
             trav = sorted({c.V_alpha for c in candidates})
@@ -1027,6 +1394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 use_msa_server=args.use_msa_server,
                 protenix_model=args.protenix_model,
                 allow_unsafe_protenix_single_seq=args.allow_unsafe_protenix_single_seq,
+                allow_unsafe_mol1_single_seq=args.allow_unsafe_mol1_single_seq,
             )
         else:
             jobs = [j for j in _load_jobs(plan_path) if j.engine in set(args.engines)]
@@ -1042,12 +1410,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(
                 f"--protenix-chunk-size must be >= 1, got {args.protenix_chunk_size}"
             )
+        if args.mol1_chunk_size < 1:
+            raise ValueError(f"--mol1-chunk-size must be >= 1, got {args.mol1_chunk_size}")
 
         shard_jobs = [j for idx, j in enumerate(jobs) if idx % args.num_shards == args.shard_index]
         total_shard_jobs = len(shard_jobs)
         summaries: list[dict[str, Any]] = []
         chunk_plans: list[dict[str, Any]] = []
         protenix_chunk_plans: list[dict[str, Any]] = []
+        mol1_chunk_plans: list[dict[str, Any]] = []
         done_count = 0
 
         # Group Boltz-2 jobs by engine and run in chunked YAML directories.
@@ -1100,9 +1471,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             summaries.extend(px_summaries)
             protenix_chunk_plans.extend(px_chunks)
 
-        # Run any remaining non-Boltz, non-Protenix jobs per job with checkpointing.
+        # Run Mol-1 jobs in batched JSON chunks.
+        mol1_jobs = [j for j in shard_jobs if j.engine == "mol1"]
+        if mol1_jobs:
+            m1_summaries, done_count, m1_chunks = _run_mol1_chunked(
+                mol1_jobs,
+                out_dir,
+                shard_index=args.shard_index,
+                num_shards=args.num_shards,
+                total_shard_jobs=total_shard_jobs,
+                completed_so_far=done_count,
+                chunk_size=args.mol1_chunk_size,
+                mol1_root=args.mol1_root,
+                seed=args.seed,
+                mol1_cycles=args.mol1_cycles,
+                mol1_samples=args.mol1_samples,
+                mol1_diffusion_chunk_size=args.mol1_diffusion_chunk_size,
+                mol1_trimul_kernel=args.mol1_trimul_kernel,
+                mol1_triatt_kernel=args.mol1_triatt_kernel,
+                mol1_enable_tf32=args.mol1_enable_tf32,
+                mol1_keep_full_json=args.mol1_keep_full_json,
+                allow_unsafe_single_seq=args.allow_unsafe_mol1_single_seq,
+                dry_run=args.dry_run,
+            )
+            summaries.extend(m1_summaries)
+            mol1_chunk_plans.extend(m1_chunks)
+
+        # Run any remaining non-Boltz, non-Protenix, non-Mol-1 jobs per job with checkpointing.
         other_jobs = [
-            j for j in shard_jobs if j.engine not in ENGINE_BOLTZ_CONFIGS and j.engine != "protenix"
+            j
+            for j in shard_jobs
+            if j.engine not in ENGINE_BOLTZ_CONFIGS and j.engine not in ("protenix", "mol1")
         ]
         for job in other_jobs:
             meta = _run_job_local(
@@ -1118,6 +1517,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sampling_steps=args.sampling_steps,
                 use_msa_server=args.use_msa_server,
                 allow_unsafe_single_seq=args.allow_unsafe_protenix_single_seq,
+                mol1_root=args.mol1_root,
+                mol1_cycles=args.mol1_cycles,
+                mol1_samples=args.mol1_samples,
+                mol1_diffusion_chunk_size=args.mol1_diffusion_chunk_size,
+                mol1_trimul_kernel=args.mol1_trimul_kernel,
+                mol1_triatt_kernel=args.mol1_triatt_kernel,
+                mol1_enable_tf32=args.mol1_enable_tf32,
+                mol1_keep_full_json=args.mol1_keep_full_json,
                 dry_run=args.dry_run,
             )
             summaries.append(meta)
@@ -1144,8 +1551,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "boltz_chunk_size": args.boltz_chunk_size,
             "protenix_chunk_size": args.protenix_chunk_size,
             "protenix_n_samples": args.protenix_n_samples,
+            "mol1_chunk_size": args.mol1_chunk_size,
+            "mol1_cycles": args.mol1_cycles,
+            "mol1_samples": args.mol1_samples,
             "n_boltz_chunks_by_engine": n_chunks_by_engine,
             "n_protenix_chunks": len(protenix_chunk_plans),
+            "n_mol1_chunks": len(mol1_chunk_plans),
             "completed": sum(1 for s in summaries if s["status"] == "completed"),
             "skipped_cached": sum(1 for s in summaries if s["status"] == "skipped_cached"),
             "dry_run": args.dry_run,
@@ -1153,6 +1564,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             output_summary["planned_chunks"] = chunk_plans[:6]
             output_summary["planned_protenix_chunks"] = protenix_chunk_plans[:6]
+            output_summary["planned_mol1_chunks"] = mol1_chunk_plans[:6]
         print(json.dumps(output_summary, indent=2))
         return 0
 

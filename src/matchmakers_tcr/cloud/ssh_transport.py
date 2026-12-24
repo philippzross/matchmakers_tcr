@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -36,8 +37,10 @@ REMOTE_RUN_DIR = f"{REMOTE_BASE_DIR}/run"
 REMOTE_TARGETS_DIR = f"{REMOTE_BASE_DIR}/targets"
 REMOTE_MSA_DIR = f"{REMOTE_BASE_DIR}/msas"
 REMOTE_VENV_DIR = f"{REMOTE_BASE_DIR}/.venv"
+REMOTE_VENV_MOL1 = f"{REMOTE_BASE_DIR}/mol1_venv"
 REMOTE_BOLTZ_CACHE = f"{REMOTE_BASE_DIR}/weights/boltz"
 REMOTE_PROTENIX_ROOT = f"{REMOTE_BASE_DIR}/weights/protenix"
+REMOTE_MOL1_ROOT = f"{REMOTE_BASE_DIR}/mol1"
 
 
 def _ssh_base_args(host: str, port: int, key_path: Path) -> list[str]:
@@ -283,6 +286,16 @@ def _build_run_inputs_tarball(
         for variant in (str(local_targets_dir.resolve()), str(local_targets_dir)):
             if variant and (variant, REMOTE_TARGETS_DIR) not in replacements:
                 replacements.append((variant, REMOTE_TARGETS_DIR))
+    for variant in (str(prepared_dir.resolve()), str(prepared_dir)):
+        if variant and variant != "." and (variant, REMOTE_RUN_DIR) not in replacements:
+            replacements.append((variant, REMOTE_RUN_DIR))
+
+    repl_pattern: re.Pattern[str] | None = None
+    repl_map: dict[str, str] = {}
+    if replacements:
+        repl_map = dict(replacements)
+        ordered_olds = sorted(repl_map, key=len, reverse=True)
+        repl_pattern = re.compile("|".join(re.escape(old) for old in ordered_olds))
 
     with tarfile.open(dest_tar, "w:gz") as tf:
         tf.add(manifest_path, arcname="tcr_design_manifest.json", recursive=False)
@@ -299,10 +312,9 @@ def _build_run_inputs_tarball(
                 for fname in sorted(files):
                     full = Path(root) / fname
                     arc = str(rel_root / fname)
-                    if replacements and full.suffix in (".yaml", ".yml", ".json"):
+                    if repl_pattern is not None and full.suffix in (".yaml", ".yml", ".json"):
                         text = full.read_text(encoding="utf-8")
-                        for old, new in replacements:
-                            text = text.replace(old, new)
+                        text = repl_pattern.sub(lambda m: repl_map[m.group(0)], text)
                         _add_bytes_to_tar(tf, arc, text.encode("utf-8"))
                     else:
                         tf.add(full, arcname=arc, recursive=False)
