@@ -68,7 +68,8 @@ _POLAR_HBOND_ELEMENTS: frozenset[str] = frozenset({"N", "O"})
 _CDR3_HYDROPHOBIC_AAS: frozenset[str] = frozenset("AVILMFW")
 
 # Supported co-folding engine identifiers.
-SUPPORTED_ENGINES: tuple[str, ...] = ("boltz2_xray", "boltz2_md", "protenix")
+SUPPORTED_ENGINES: tuple[str, ...] = ("boltz2_xray", "boltz2_md", "protenix", "mol1")
+AF3_JSON_ENGINES: tuple[str, ...] = ("protenix", "mol1")
 
 ENGINE_BOLTZ_CONFIGS: dict[str, dict[str, Any]] = {
     "boltz2_xray": {
@@ -672,6 +673,68 @@ def build_protenix_cli_command(
     return cmd
 
 
+def build_mol1_cli_command(
+    input_json: str | Path,
+    out_dir: str | Path,
+    *,
+    seeds: Sequence[int] = (101,),
+    n_cycle: int = 20,
+    n_sample: int = 5,
+    dtype: str = "bf16",
+    use_msa: bool = True,
+    use_template: bool = False,
+    need_atom_confidence: bool = True,
+    trimul_kernel: str = "auto",
+    triatt_kernel: str = "auto",
+    enable_tf32: bool = True,
+    sample_diffusion_chunk_size: int = 5,
+    allow_unsafe_single_seq: bool = False,
+) -> list[str]:
+    """Construct a `mol pred` CLI command for the Mol-1 co-folding engine.
+
+    Raises ValueError if `use_msa=False` unless `allow_unsafe_single_seq=True`,
+    because single-sequence inference severely degrades accuracy on multi-chain
+    TCR-pMHC complexes.
+    """
+    if not use_msa and not allow_unsafe_single_seq:
+        raise ValueError(
+            "Refusing to run Mol-1 with use_msa=False: single-sequence inference "
+            "collapses accuracy on multi-chain TCR-pMHC complexes. "
+            "Provide cached MSAs with `use_msa=True`, or pass "
+            "`allow_unsafe_single_seq=True` to override."
+        )
+    return [
+        "mol",
+        "pred",
+        "-i",
+        str(input_json),
+        "-o",
+        str(out_dir),
+        "-s",
+        ",".join(str(s) for s in seeds),
+        "-c",
+        str(n_cycle),
+        "-e",
+        str(n_sample),
+        "-d",
+        str(dtype),
+        "--use_msa",
+        "true" if use_msa else "false",
+        "--use_template",
+        "true" if use_template else "false",
+        "--need_atom_confidence",
+        "true" if need_atom_confidence else "false",
+        "--trimul_kernel",
+        str(trimul_kernel),
+        "--triatt_kernel",
+        str(triatt_kernel),
+        "--enable_tf32",
+        "true" if enable_tf32 else "false",
+        "--infer_setting.sample_diffusion_chunk_size",
+        str(sample_diffusion_chunk_size),
+    ]
+
+
 def build_v_gene_msa_cache_plan(
     trav_genes: Sequence[str] | None = None,
     trbv_genes: Sequence[str] | None = None,
@@ -840,6 +903,7 @@ def prepare_cofold_jobs(
     use_msa_server: bool = False,
     protenix_model: str = "protenix_base_default_v1.0.0",
     allow_unsafe_protenix_single_seq: bool = False,
+    allow_unsafe_mol1_single_seq: bool = False,
 ) -> list[CofoldJobSpec]:
     """Generate paired (Target, WT, optional decoys, optional 7x template) co-fold job inputs."""
     reference = ref or load_reference()
@@ -959,11 +1023,17 @@ def prepare_cofold_jobs(
             b2m_boltz_csv = target_b2m_csv
 
     include_b2m = not groove_only
+    has_json_engine = any(eng in AF3_JSON_ENGINES for eng in engines)
     require_protenix_msa = (
         "protenix" in engines
         and not use_msa_server
         and "esm" not in protenix_model.lower()
         and not allow_unsafe_protenix_single_seq
+    )
+    require_mol1_msa = (
+        "mol1" in engines
+        and not use_msa_server
+        and not allow_unsafe_mol1_single_seq
     )
 
     def _raise_missing_protenix_msa(missing_items: Sequence[str]) -> None:
@@ -977,21 +1047,34 @@ def prepare_cofold_jobs(
             "`--allow-unsafe-protenix-single-seq` to override."
         )
 
-    if require_protenix_msa:
+    def _raise_missing_mol1_msa(missing_items: Sequence[str]) -> None:
+        raise ValueError(
+            f"Missing required Mol-1 unpaired A3M MSA(s): {', '.join(missing_items)}. "
+            "Mol-1 single-sequence inference degrades accuracy severely on 5-chain "
+            "TCR-pMHC complexes. Pass `--msa-dir` with cached A3Ms, run with "
+            "`--build-msa-cache --fetch-missing-msas`, or pass "
+            "`allow_unsafe_mol1_single_seq=True` to override."
+        )
+
+    if require_protenix_msa or require_mol1_msa:
         missing_core: list[str] = []
         if hla_u_a3m is None:
             missing_core.append("heavy_unpaired.a3m")
         if include_b2m and b2m_u_a3m is None:
             missing_core.append("b2m_unpaired.a3m")
         if missing_core:
-            _raise_missing_protenix_msa(missing_core)
+            if require_protenix_msa:
+                _raise_missing_protenix_msa(missing_core)
+            else:
+                _raise_missing_mol1_msa(missing_core)
 
     pep_msa_dir = inputs_root / "peptide_a3m"
-    if "protenix" in engines:
+    if has_json_engine:
         pep_msa_dir.mkdir(parents=True, exist_ok=True)
 
     jobs: list[CofoldJobSpec] = []
     protenix_batch_payloads: list[dict[str, Any]] = []
+    mol1_batch_payloads: list[dict[str, Any]] = []
     n_heavy = HLA_GROOVE_MAX_RESIDUE if groove_only else len(manifest.hla_a0201_heavy_seq)
     n_b2m = 0 if groove_only else len(manifest.human_b2m_seq)
 
@@ -1050,8 +1133,8 @@ def prepare_cofold_jobs(
         cand_a_csv = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_alpha.csv",))
         cand_b_csv = _find_cached_msa(msa_root, (f"chains/{cand.candidate_id}_beta.csv",))
 
-        need_padded_a3m = "protenix" in engines or (has_boltz_engine and cand_a_csv is None)
-        need_padded_b3m = "protenix" in engines or (has_boltz_engine and cand_b_csv is None)
+        need_padded_a3m = has_json_engine or (has_boltz_engine and cand_a_csv is None)
+        need_padded_b3m = has_json_engine or (has_boltz_engine and cand_b_csv is None)
         if msa_root is not None:
             if need_padded_a3m and cand_au is None and va_u is not None:
                 v_recs = parse_a3m_text(va_u.read_text(encoding="utf-8"))
@@ -1103,14 +1186,17 @@ def prepare_cofold_jobs(
         boltz_alpha_csv = cand_a_csv if cand_a_csv is not None else va_csv
         boltz_beta_csv = cand_b_csv if cand_b_csv is not None else vb_csv
 
-        if require_protenix_msa:
+        if require_protenix_msa or require_mol1_msa:
             missing_cand: list[str] = []
             if cand_au is None:
                 missing_cand.append(f"{cand.candidate_id} alpha ({cand.V_alpha})")
             if cand_bu is None:
                 missing_cand.append(f"{cand.candidate_id} beta ({cand.V_beta})")
             if missing_cand:
-                _raise_missing_protenix_msa(missing_cand)
+                if require_protenix_msa:
+                    _raise_missing_protenix_msa(missing_cand)
+                else:
+                    _raise_missing_mol1_msa(missing_cand)
 
         for cond, conf_id, is_wt, pep, tmpl_cif in conditions:
             cond_slug = cond.replace(":", "_")
@@ -1122,8 +1208,8 @@ def prepare_cofold_jobs(
             chain_lengths[CHAIN_TCR_BETA] = len_beta
 
             for eng in engines:
-                # Template-matrix runs are Boltz-2-specific (Protenix CLI doesn't take Boltz YAML).
-                if tmpl_cif is not None and eng == "protenix":
+                # Template-matrix runs are Boltz-2-specific (Protenix/Mol-1 don't take Boltz YAML).
+                if tmpl_cif is not None and eng in AF3_JSON_ENGINES:
                     continue
                 job_id = f"{cand.candidate_id}__{cond_slug}__{eng}"
 
@@ -1155,7 +1241,7 @@ def prepare_cofold_jobs(
                     input_path = str(yaml_path)
                     method = str(ENGINE_BOLTZ_CONFIGS[eng]["method"])
                 else:
-                    eng_dir = inputs_root / "protenix"
+                    eng_dir = inputs_root / eng
                     eng_dir.mkdir(parents=True, exist_ok=True)
                     pep_a3m = pep_msa_dir / f"{pep}.a3m"
                     if not pep_a3m.exists():
@@ -1183,7 +1269,10 @@ def prepare_cofold_jobs(
                         beta_unpaired_msa_path=cand_bu,
                         beta_paired_msa_path=cand_bp,
                     )
-                    protenix_batch_payloads.append(job_json)
+                    if eng == "protenix":
+                        protenix_batch_payloads.append(job_json)
+                    elif eng == "mol1":
+                        mol1_batch_payloads.append(job_json)
                     job_json_path = eng_dir / f"{job_id}.json"
                     job_json_path.write_text(json.dumps([job_json], indent=2), encoding="utf-8")
                     input_path = str(job_json_path)
@@ -1213,6 +1302,9 @@ def prepare_cofold_jobs(
     if protenix_batch_payloads:
         batch_path = inputs_root / "protenix_batch.json"
         batch_path.write_text(json.dumps(protenix_batch_payloads, indent=2), encoding="utf-8")
+    if mol1_batch_payloads:
+        mol1_batch_path = inputs_root / "mol1_batch.json"
+        mol1_batch_path.write_text(json.dumps(mol1_batch_payloads, indent=2), encoding="utf-8")
 
     plan_path = root / "cofold_jobs.json"
     plan_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3129,37 +3221,51 @@ def _discover_job_samples(
             ]
         return []
 
-    # Protenix sample discovery (`*sample_<idx>.*` with legacy `pae_<job_id>.npz` fallback for 0).
-    cif_by_idx = _index_files(job_out.glob("*sample_*.cif"), _PROTENIX_SAMPLE_IDX_RE)
+    # Protenix / Mol-1 sample discovery (`*sample_<idx>.*`), supporting both flattened
+    # `<job_out>/` and raw CLI `<job_out>/seed_*/predictions/` layouts.
+    pred_dir = job_out
+    cif_by_idx = _index_files(pred_dir.glob("*sample_*.cif"), _PROTENIX_SAMPLE_IDX_RE)
+    if not cif_by_idx:
+        for seed_pred_dir in sorted(job_out.glob("seed_*/predictions")):
+            if not seed_pred_dir.is_dir():
+                continue
+            found = _index_files(seed_pred_dir.glob("*sample_*.cif"), _PROTENIX_SAMPLE_IDX_RE)
+            if found:
+                pred_dir = seed_pred_dir
+                cif_by_idx = found
+                break
     if not cif_by_idx:
         return []
+
     conf_by_idx = _index_files(
-        job_out.glob("*summary_confidence_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
+        pred_dir.glob("*summary_confidence_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
     )
-    pae_by_idx = _index_files(job_out.glob("pae_*_sample_*.npz"), _PROTENIX_SAMPLE_IDX_RE)
+    pae_by_idx = _index_files(pred_dir.glob("pae_*_sample_*.npz"), _PROTENIX_SAMPLE_IDX_RE)
     for idx, p in _index_files(
-        job_out.glob("*pae*_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
+        pred_dir.glob("*pae*_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
     ).items():
         pae_by_idx.setdefault(idx, p)
     for idx, p in _index_files(
-        job_out.glob("*full_data_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
+        pred_dir.glob("*full_data_sample_*.json"), _PROTENIX_SAMPLE_IDX_RE
     ).items():
         pae_by_idx.setdefault(idx, p)
 
     if 0 in cif_by_idx and 0 not in pae_by_idx:
-        single_pae = job_out / f"pae_{job.job_id}.npz"
-        if single_pae.is_file():
-            pae_by_idx[0] = single_pae
-        else:
+        for search_dir in (pred_dir, job_out) if pred_dir != job_out else (job_out,):
+            single_pae = search_dir / f"pae_{job.job_id}.npz"
+            if single_pae.is_file():
+                pae_by_idx[0] = single_pae
+                break
             unindexed_pae = [
                 p
-                for p in sorted(job_out.glob("pae_*.npz"))
+                for p in sorted(search_dir.glob("pae_*.npz"))
                 if _PROTENIX_SAMPLE_IDX_RE.search(p.name) is None
             ]
             if unindexed_pae:
                 pae_by_idx[0] = unindexed_pae[0]
+                break
     if not conf_by_idx and len(cif_by_idx) == 1:
-        legacy_conf = sorted(job_out.glob("*summary_confidence_*.json"))
+        legacy_conf = sorted(pred_dir.glob("*summary_confidence_*.json"))
         if legacy_conf:
             conf_by_idx[min(cif_by_idx)] = legacy_conf[0]
 
@@ -3370,6 +3476,9 @@ def score_completed_jobs(
         decoy_list: list[dict[str, Any]] = []
         prot_target: dict[str, Any] | None = None
         prot_wt: dict[str, Any] | None = None
+        mol1_target: dict[str, Any] | None = None
+        mol1_wt: dict[str, Any] | None = None
+        mol1_decoys: list[dict[str, Any]] = []
 
         for eng_pref in ("boltz2_xray", "boltz2_md"):
             if primary_target is None:
@@ -3389,10 +3498,21 @@ def score_completed_jobs(
                 prot_target = job_metrics[j.job_id]
             elif j.engine == "protenix" and j.condition == "wt":
                 prot_wt = job_metrics[j.job_id]
+            elif j.engine == "mol1" and j.condition == "target":
+                mol1_target = job_metrics[j.job_id]
+            elif j.engine == "mol1" and j.condition == "wt":
+                mol1_wt = job_metrics[j.job_id]
+            elif j.engine == "mol1" and j.condition.startswith("decoy:"):
+                mol1_decoys.append(job_metrics[j.job_id])
 
         if primary_target is None and prot_target is not None:
             primary_target = prot_target
             primary_wt = prot_wt
+        elif primary_target is None and mol1_target is not None:
+            primary_target = mol1_target
+            primary_wt = mol1_wt
+            if not decoy_list:
+                decoy_list = mol1_decoys
 
         if primary_target is None:
             continue

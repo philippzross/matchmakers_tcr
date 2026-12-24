@@ -6531,3 +6531,493 @@ def test_init_target_manifest_validation_and_cli_defaults(tmp_path: Path) -> Non
     assert loaded_def.budget_guardrails.guaranteed_tested_per_epitope == 5
 
 
+# ---------------------------------------------------------------------------
+# Mol-1 Independent Verification Plan (Step 1)
+# ---------------------------------------------------------------------------
+
+
+def test_build_mol1_cli_command_defaults_custom_and_fail_fast() -> None:
+    from matchmakers_tcr.pipelines.cofold_screen import (
+        SUPPORTED_ENGINES,
+        build_mol1_cli_command,
+    )
+
+    assert "mol1" in SUPPORTED_ENGINES
+
+    cmd = build_mol1_cli_command("in.json", "out_dir")
+    assert cmd[:2] == ["mol", "pred"]
+    assert cmd[cmd.index("-i") + 1] == "in.json"
+    assert cmd[cmd.index("-o") + 1] == "out_dir"
+    assert cmd[cmd.index("-s") + 1] == "101"
+    assert cmd[cmd.index("-c") + 1] == "20"
+    assert cmd[cmd.index("-e") + 1] == "5"
+    assert cmd[cmd.index("-d") + 1] == "bf16"
+    assert cmd[cmd.index("--use_msa") + 1] == "true"
+    assert cmd[cmd.index("--use_template") + 1] == "false"
+    assert cmd[cmd.index("--need_atom_confidence") + 1] == "true"
+    assert cmd[cmd.index("--trimul_kernel") + 1] == "auto"
+    assert cmd[cmd.index("--triatt_kernel") + 1] == "auto"
+    assert cmd[cmd.index("--enable_tf32") + 1] == "true"
+    assert cmd[cmd.index("--infer_setting.sample_diffusion_chunk_size") + 1] == "5"
+
+    cmd_custom = build_mol1_cli_command(
+        "batch.json",
+        "preds",
+        seeds=(101, 202),
+        n_cycle=12,
+        n_sample=3,
+        dtype="fp32",
+        use_template=True,
+        need_atom_confidence=False,
+        trimul_kernel="torch",
+        triatt_kernel="cuequivariance",
+        enable_tf32=False,
+        sample_diffusion_chunk_size=1,
+    )
+    assert cmd_custom[cmd_custom.index("-s") + 1] == "101,202"
+    assert cmd_custom[cmd_custom.index("-c") + 1] == "12"
+    assert cmd_custom[cmd_custom.index("-e") + 1] == "3"
+    assert cmd_custom[cmd_custom.index("-d") + 1] == "fp32"
+    assert cmd_custom[cmd_custom.index("--use_template") + 1] == "true"
+    assert cmd_custom[cmd_custom.index("--need_atom_confidence") + 1] == "false"
+    assert cmd_custom[cmd_custom.index("--trimul_kernel") + 1] == "torch"
+    assert cmd_custom[cmd_custom.index("--triatt_kernel") + 1] == "cuequivariance"
+    assert cmd_custom[cmd_custom.index("--enable_tf32") + 1] == "false"
+    assert cmd_custom[cmd_custom.index("--infer_setting.sample_diffusion_chunk_size") + 1] == "1"
+
+    with pytest.raises(ValueError, match="use_msa=False"):
+        build_mol1_cli_command("in.json", "out_dir", use_msa=False)
+
+    cmd_override = build_mol1_cli_command(
+        "in.json",
+        "out_dir",
+        use_msa=False,
+        allow_unsafe_single_seq=True,
+    )
+    assert cmd_override[cmd_override.index("--use_msa") + 1] == "false"
+
+
+def test_prepare_cofold_jobs_mol1_msa_guard_padding_and_json(tmp_path: Path) -> None:
+    from matchmakers_tcr.assembly import assemble_alpha, assemble_beta
+    from matchmakers_tcr.pipelines.cofold_screen import prepare_cofold_jobs
+    from matchmakers_tcr.pipelines.msa_cache import (
+        aligned_col_count,
+        parse_a3m_text,
+        safe_gene_name,
+    )
+
+    ref = load_reference()
+    manifest = load_design_manifest()
+    cand = DesignedCandidateRecord(
+        candidate_id="c_mol1_1",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+
+    # 1. Fail-fast when msa_dir is omitted
+    with pytest.raises(ValueError, match="Missing required Mol-1 unpaired A3M"):
+        prepare_cofold_jobs(
+            [cand],
+            manifest,
+            tmp_path / "fail_no_msa",
+            ref=ref,
+            engines=("mol1",),
+            include_decoys=False,
+        )
+
+    # 2. Explicit unsafe override bypasses guard
+    jobs_override = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        tmp_path / "override_ok",
+        ref=ref,
+        engines=("mol1",),
+        include_decoys=False,
+        allow_unsafe_mol1_single_seq=True,
+    )
+    assert len(jobs_override) == 2
+    assert all(j.engine == "mol1" for j in jobs_override)
+
+    # 3. Core MSAs without v_genes fail fast
+    msa_dir = tmp_path / "msa"
+    v_dir = msa_dir / "v_genes"
+    v_dir.mkdir(parents=True)
+    for fname, seq in (
+        ("heavy_unpaired.a3m", manifest.hla_a0201_heavy_seq),
+        ("heavy_paired.a3m", manifest.hla_a0201_heavy_seq),
+        ("b2m_unpaired.a3m", manifest.human_b2m_seq),
+        ("b2m_paired.a3m", manifest.human_b2m_seq),
+    ):
+        (msa_dir / fname).write_text(f">query\n{seq}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="c_mol1_1 alpha"):
+        prepare_cofold_jobs(
+            [cand],
+            manifest,
+            tmp_path / "fail_no_vgene",
+            ref=ref,
+            engines=("mol1",),
+            include_decoys=False,
+            msa_dir=msa_dir,
+        )
+
+    # 4. Complete MSAs auto-pad candidate A3Ms and emit valid Mol-1 job/batch JSONs
+    va_seq = ref.trav[cand.V_alpha]
+    vb_seq = ref.trbv[cand.V_beta]
+    (v_dir / f"{safe_gene_name(cand.V_alpha)}_unpaired.a3m").write_text(
+        f">query\n{va_seq}\n>hit_a\n{va_seq}\n", encoding="utf-8"
+    )
+    (v_dir / f"{safe_gene_name(cand.V_beta)}_unpaired.a3m").write_text(
+        f">query\n{vb_seq}\n>hit_b\n{vb_seq}\n", encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "mol1_ok"
+    jobs = prepare_cofold_jobs(
+        [cand],
+        manifest,
+        out_dir,
+        ref=ref,
+        engines=("mol1",),
+        include_decoys=True,
+        template_matrix=True,
+        msa_dir=msa_dir,
+    )
+    # target + wt + 2 decoys (template:* jobs skipped for AF3 JSON engines)
+    assert [j.condition for j in jobs] == ["target", "wt", "decoy:3REW", "decoy:7ZUC"]
+    assert all(j.engine == "mol1" and j.method is None for j in jobs)
+    assert (out_dir / "inputs" / "mol1_batch.json").is_file()
+    assert not (out_dir / "inputs" / "protenix_batch.json").exists()
+
+    batch = json.loads((out_dir / "inputs" / "mol1_batch.json").read_text(encoding="utf-8"))
+    assert len(batch) == 4
+    single = json.loads(Path(jobs[0].input_path).read_text(encoding="utf-8"))
+    assert Path(jobs[0].input_path).parent == out_dir / "inputs" / "mol1"
+    assert single == [batch[0]]
+    assert single[0]["name"] == jobs[0].job_id
+
+    chains_by_id = {c["proteinChain"]["id"][0]: c["proteinChain"] for c in single[0]["sequences"]}
+    assert list(chains_by_id) == ["A", "B", "C", "D", "E"]
+    for cid in ("A", "B", "C", "D", "E"):
+        assert Path(chains_by_id[cid]["unpairedMsaPath"]).is_file()
+        assert Path(chains_by_id[cid]["pairedMsaPath"]).is_file()
+
+    # Peptide A3M is single-sequence query
+    pep_a3m = Path(chains_by_id["C"]["unpairedMsaPath"])
+    assert pep_a3m.read_text(encoding="utf-8") == ">query\nYLSGLNYLV\n"
+
+    # Auto-padded TCR A3Ms match assembled variable-domain lengths
+    alpha_var = assemble_alpha(
+        cand.V_alpha, cand.CDR3_alpha, cand.J_alpha, ref, include_constant=False
+    )
+    beta_var = assemble_beta(
+        cand.V_beta, cand.CDR3_beta, cand.J_beta, ref, include_constant=False
+    )
+    a_recs = parse_a3m_text(Path(chains_by_id["D"]["unpairedMsaPath"]).read_text(encoding="utf-8"))
+    b_recs = parse_a3m_text(Path(chains_by_id["E"]["unpairedMsaPath"]).read_text(encoding="utf-8"))
+    assert len(a_recs) == 2 and all(aligned_col_count(s) == len(alpha_var) for _, s in a_recs)
+    assert len(b_recs) == 2 and all(aligned_col_count(s) == len(beta_var) for _, s in b_recs)
+
+
+def test_score_completed_jobs_mol1_nested_predictions_and_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from matchmakers_tcr.pipelines import cofold_screen
+
+    manifest = load_design_manifest()
+    yls = manifest.targets["YLS"]
+    targets_dir = tmp_path / "targets"
+    yls_dir = targets_dir / "YLS"
+    yls_dir.mkdir(parents=True)
+    for conf in yls.conformers:
+        (yls_dir / Path(conf.modal_path).name).write_text(conf.conformer_id, encoding="utf-8")
+
+    cand = DesignedCandidateRecord(
+        candidate_id="cand_mol1",
+        target_id="YLS",
+        Epitope="YLSGLNYLV",
+        design_conformer_id="YLS_MD0",
+        scaffold_id="s1",
+        design_engine="mock",
+        V_alpha="TRAV1-2",
+        J_alpha="TRAJ33",
+        CDR3_alpha="CAVRDSNYQLIW",
+        V_beta="TRBV6-5",
+        J_beta="TRBJ2-7",
+        CDR3_beta="CASSLGQAYEQYF",
+    )
+
+    chain_lengths = {"A": 4, "B": 2, "C": 3, "D": 5, "E": 5}
+    cdr3a_rng = (1, 3)
+    cdr3b_rng = (2, 4)
+
+    def _make_pae(val: float) -> list[list[float]]:
+        n = 19
+        mat = [[12.0 for _ in range(n)] for _ in range(n)]
+        for p in (6, 7, 8):
+            for idx in (10, 11, 16, 17):
+                mat[p][idx] = val
+                mat[idx][p] = val
+        return mat
+
+    def _pair_mat(pair_val: float) -> list[list[float]]:
+        m = [[0.5 for _ in range(5)] for _ in range(5)]
+        for r, c in ((2, 3), (3, 2), (2, 4), (4, 2)):
+            m[r][c] = pair_val
+        return m
+
+    results_dir = tmp_path / "results"
+    jobs: list[cofold_screen.CofoldJobSpec] = []
+
+    # Target: nested seed_101/predictions/ with 3 diffusion samples & full_data JSONs
+    t_jid = "cand_mol1__target__mol1"
+    t_pred = results_dir / "mol1" / t_jid / "seed_101" / "predictions"
+    t_pred.mkdir(parents=True)
+    for idx, iptm_val, ipae_val, pair_val in (
+        (0, 0.80, 2.5, 0.72),
+        (1, 0.86, 3.0, 0.78),
+        (2, 0.90, 6.0, 0.84),
+    ):
+        (t_pred / f"{t_jid}_sample_{idx}.cif").write_text(f"M{idx}", encoding="utf-8")
+        (t_pred / f"{t_jid}_summary_confidence_sample_{idx}.json").write_text(
+            json.dumps(
+                {
+                    "iptm": iptm_val,
+                    "ranking_score": iptm_val,
+                    "chain_pair_iptm": _pair_mat(pair_val),
+                }
+            ),
+            encoding="utf-8",
+        )
+        (t_pred / f"{t_jid}_full_data_sample_{idx}.json").write_text(
+            json.dumps({"token_pair_pae": _make_pae(ipae_val)}),
+            encoding="utf-8",
+        )
+    jobs.append(
+        cofold_screen.CofoldJobSpec(
+            job_id=t_jid,
+            candidate_id=cand.candidate_id,
+            target_id="YLS",
+            condition="target",
+            conformer_id="YLS_MD0",
+            is_wt=False,
+            peptide="YLSGLNYLV",
+            engine="mol1",
+            method=None,
+            groove_only=False,
+            include_b2m=True,
+            template_cif_path=None,
+            input_path=f"{t_jid}.json",
+            cdr3_alpha_range=cdr3a_rng,
+            cdr3_beta_range=cdr3b_rng,
+            chain_lengths=chain_lengths,
+        )
+    )
+
+    # WT: nested seed_101/predictions/ with legacy pae_<job_id>.npz at job_out
+    w_jid = "cand_mol1__wt__mol1"
+    w_job_out = results_dir / "mol1" / w_jid
+    w_pred = w_job_out / "seed_101" / "predictions"
+    w_pred.mkdir(parents=True)
+    (w_pred / f"{w_jid}_sample_0.cif").write_text("W0", encoding="utf-8")
+    (w_pred / f"{w_jid}_summary_confidence_sample_0.json").write_text(
+        json.dumps({"iptm": 0.58, "ranking_score": 0.58, "chain_pair_iptm": _pair_mat(0.45)}),
+        encoding="utf-8",
+    )
+    pae_map = {str(w_job_out / f"pae_{w_jid}.npz"): _make_pae(7.0)}
+    (w_job_out / f"pae_{w_jid}.npz").write_bytes(b"NPZ")
+    jobs.append(
+        cofold_screen.CofoldJobSpec(
+            job_id=w_jid,
+            candidate_id=cand.candidate_id,
+            target_id="YLS",
+            condition="wt",
+            conformer_id="YLS_WT_S0",
+            is_wt=True,
+            peptide="YLSGLNNLV",
+            engine="mol1",
+            method=None,
+            groove_only=False,
+            include_b2m=True,
+            template_cif_path=None,
+            input_path=f"{w_jid}.json",
+            cdr3_alpha_range=cdr3a_rng,
+            cdr3_beta_range=cdr3b_rng,
+            chain_lengths=chain_lengths,
+        )
+    )
+
+    # Decoy: nested seed_101/predictions/
+    d_jid = "cand_mol1__decoy_3REW__mol1"
+    d_pred = results_dir / "mol1" / d_jid / "seed_101" / "predictions"
+    d_pred.mkdir(parents=True)
+    (d_pred / f"{d_jid}_sample_0.cif").write_text("D0", encoding="utf-8")
+    (d_pred / f"{d_jid}_summary_confidence_sample_0.json").write_text(
+        json.dumps({"iptm": 0.42, "ranking_score": 0.42, "chain_pair_iptm": _pair_mat(0.30)}),
+        encoding="utf-8",
+    )
+    (d_pred / f"{d_jid}_full_data_sample_0.json").write_text(
+        json.dumps({"token_pair_pae": _make_pae(9.5)}),
+        encoding="utf-8",
+    )
+    jobs.append(
+        cofold_screen.CofoldJobSpec(
+            job_id=d_jid,
+            candidate_id=cand.candidate_id,
+            target_id="YLS",
+            condition="decoy:3REW",
+            conformer_id="3REW",
+            is_wt=False,
+            peptide="ILKEPVHGV",
+            engine="mol1",
+            method=None,
+            groove_only=False,
+            include_b2m=True,
+            template_cif_path=None,
+            input_path=f"{d_jid}.json",
+            cdr3_alpha_range=cdr3a_rng,
+            cdr3_beta_range=cdr3b_rng,
+            chain_lengths=chain_lengths,
+        )
+    )
+
+    class _FakeNpz:
+        def __init__(self, mat: list[list[float]]) -> None:
+            self.files = ["pae"]
+            self._mat = mat
+
+        def __getitem__(self, key: str) -> list[list[float]]:
+            return self._mat
+
+    fake_np = types.ModuleType("numpy")
+    fake_np.load = lambda path: _FakeNpz(pae_map[str(path)])  # type: ignore[attr-defined]
+    fake_np.array = lambda data, dtype=float: list(data)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(
+        cofold_screen,
+        "compute_cofold_geometry_and_contacts",
+        lambda *a, **kw: cofold_screen.CofoldGeometryMetrics(
+            crossing_angle_deg=62.0,
+            incident_angle_deg=11.0,
+            canonical_polarity=True,
+            pep_contacts=120,
+            mhc_contacts=240,
+            total_contacts=360,
+            pep_contact_fraction=0.3333,
+            pep_contacts_p4_p8=80,
+            hydrophobic_mhc=5,
+            contacts_hla_r65=1,
+            mhc_alpha1_fraction=0.45,
+            tcr_com_x_A=2.5,
+            tcr_com_z_A=24.0,
+            pep_hbonds=6,
+        ),
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_read_gemmi_structure",
+        lambda p: [{"A": Path(p).read_text(encoding="utf-8"), "C": "pep"}],
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_chain_ca_by_seqid",
+        lambda tag: {i: (tag, float(i)) for i in range(1, 20)},
+    )
+    monkeypatch.setattr(
+        cofold_screen,
+        "_kabsch_rmsd_after_groove_fit",
+        lambda mg, rg, mp, rp: 0.42,
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "numpy", fake_np)
+        evaluated, all_conf_rows = cofold_screen.score_completed_jobs(
+            jobs, [cand], results_dir, manifest, targets_dir=targets_dir, sample_agg="median"
+        )
+    assert len(evaluated) == 1
+    ev = evaluated[0]
+    assert ev.n_diffusion_samples == 3
+    assert ev.target_iptm == pytest.approx(0.86)
+    assert ev.target_cdr3_pep_ipae == pytest.approx(3.0)
+    assert ev.target_pep_tcr_iptm == pytest.approx(0.78)
+    assert ev.wt_iptm == pytest.approx(0.58)
+    assert ev.wt_cdr3_pep_ipae == pytest.approx(7.0)
+    assert ev.wt_pep_tcr_iptm == pytest.approx(0.45)
+    assert ev.delta_iptm_target_minus_wt == pytest.approx(0.28)
+    assert ev.delta_ipae_wt_minus_target == pytest.approx(4.0)
+    assert ev.decoy_max_iptm == pytest.approx(0.42)
+    assert ev.decoy_min_cdr3_pep_ipae == pytest.approx(9.5)
+    assert ev.delta_decoy_ipae == pytest.approx(6.5)
+    assert ev.decoy_max_pep_tcr_iptm == pytest.approx(0.30)
+    assert ev.delta_decoy_pair_iptm == pytest.approx(0.48)
+    assert ev.crossing_angle_deg == pytest.approx(62.0)
+    assert ev.pep_contacts == 120
+    assert ev.pep_contacts_p4_p8 == 80
+    assert ev.pep_hbonds == 6
+    assert ev.induced_fit_nearest_conformer == "YLS_MD0"
+    assert ev.induced_fit_pep_rmsd == pytest.approx(0.42)
+    # Mol-1 standalone scoring must not contaminate Protenix schema fields.
+    assert ev.protenix_iptm is None
+    assert ev.protenix_delta_ipae is None
+    assert ev.protenix_geom_pass is None
+    assert ev.protenix_tier0 is None
+
+    assert len(all_conf_rows) == 7
+    assert all(r.engine == "mol1" for r in all_conf_rows)
+
+    # Mixed Boltz-2 + Mol-1 scoring keeps Boltz-2 primary and leaves Protenix fields None.
+    bx_jid = "cand_mol1__target__boltz2_xray"
+    bx_dir = results_dir / "boltz2_xray" / bx_jid
+    bx_dir.mkdir(parents=True)
+    (bx_dir / f"{bx_jid}_model_0.cif").write_text("B0", encoding="utf-8")
+    (bx_dir / f"confidence_{bx_jid}_model_0.json").write_text(
+        json.dumps({"iptm": 0.91, "confidence_score": 0.91}),
+        encoding="utf-8",
+    )
+    bx_job = cofold_screen.CofoldJobSpec(
+        job_id=bx_jid,
+        candidate_id=cand.candidate_id,
+        target_id="YLS",
+        condition="target",
+        conformer_id="YLS_MD0",
+        is_wt=False,
+        peptide="YLSGLNYLV",
+        engine="boltz2_xray",
+        method="x-ray diffraction",
+        groove_only=False,
+        include_b2m=True,
+        template_cif_path=None,
+        input_path=f"{bx_jid}.yaml",
+        cdr3_alpha_range=cdr3a_rng,
+        cdr3_beta_range=cdr3b_rng,
+        chain_lengths=chain_lengths,
+    )
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "numpy", fake_np)
+        ev_mixed, _ = cofold_screen.score_completed_jobs(
+            [*jobs, bx_job],
+            [cand],
+            results_dir,
+            manifest,
+            targets_dir=targets_dir,
+            sample_agg="median",
+        )
+    assert len(ev_mixed) == 1
+    assert ev_mixed[0].target_iptm == pytest.approx(0.91)
+    assert ev_mixed[0].protenix_iptm is None
+    assert ev_mixed[0].protenix_delta_ipae is None
+
+
+
